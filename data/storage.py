@@ -178,24 +178,45 @@ class _PgConnectionProxy:
         return _PgCursorProxy(self._conn.cursor())
 
     def execute(self, sql, params=None):
-        stripped = sql.strip()
-        if (stripped.startswith("INSERT INTO signals (") or stripped.startswith("INSERT INTO trades (")) \
-                and "RETURNING" not in stripped:
-            # save_signal()/save_trade() need cur.lastrowid, which psycopg
-            # doesn't provide -- append RETURNING id and read it back
-            # explicitly.
-            cur = self._conn.cursor()
-            cur.execute(sql.replace("?", "%s") + " RETURNING id", params if params is not None else ())
-            row = cur.fetchone()
-            return _LastRowIdCursor(cur, row[0] if row else None)
-        cur = self.cursor()
-        cur.execute(sql, params)
-        return cur
+        # AUTO-ROLLBACK (2026-12-28 incident): a failed statement leaves a
+        # Postgres connection in "current transaction is aborted" state --
+        # every later statement on it fails the same way, forever, until
+        # something calls rollback(). Nothing in this project's many
+        # best-effort try/except call sites (register_model,
+        # _persist_runtime_state, save_trade, ...) ever did that, so a
+        # single transient/schema error permanently killed storage for the
+        # rest of the process's life (confirmed in production: once
+        # register_model() hit a stale table missing a column, EVERY
+        # subsequent cycle's writes failed the same way until the container
+        # was restarted). Catching here, once, centrally, means every
+        # caller's existing try/except-and-log-and-continue pattern
+        # actually recovers on the NEXT call instead of staying broken.
+        try:
+            stripped = sql.strip()
+            if (stripped.startswith("INSERT INTO signals (") or stripped.startswith("INSERT INTO trades (")) \
+                    and "RETURNING" not in stripped:
+                # save_signal()/save_trade() need cur.lastrowid, which psycopg
+                # doesn't provide -- append RETURNING id and read it back
+                # explicitly.
+                cur = self._conn.cursor()
+                cur.execute(sql.replace("?", "%s") + " RETURNING id", params if params is not None else ())
+                row = cur.fetchone()
+                return _LastRowIdCursor(cur, row[0] if row else None)
+            cur = self.cursor()
+            cur.execute(sql, params)
+            return cur
+        except Exception:
+            self._conn.rollback()
+            raise
 
     def executemany(self, sql, seq_of_params):
-        cur = self.cursor()
-        cur.executemany(sql, seq_of_params)
-        return cur
+        try:
+            cur = self.cursor()
+            cur.executemany(sql, seq_of_params)
+            return cur
+        except Exception:
+            self._conn.rollback()
+            raise
 
     def commit(self):
         self._conn.commit()
@@ -256,6 +277,94 @@ def _schema_object_name(stmt: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _column_definitions(create_stmt: str) -> tuple[str, list[tuple[str, str]]] | None:
+    """Parses one `CREATE TABLE IF NOT EXISTS <name> (...)` statement (as
+    authored in data/schemas.py) into (table_name, [(column, base_type), ...]),
+    skipping table-level constructs (FOREIGN KEY, PRIMARY KEY-as-its-own-line,
+    etc. -- none currently appear standalone in this project's schema, but
+    this stays defensive against one being added later). Used only to drive
+    _ensure_columns_exist's best-effort ALTER TABLE ADD COLUMN IF NOT EXISTS
+    pass below -- never to create the table itself (CREATE TABLE IF NOT
+    EXISTS, above, still does that)."""
+    m = _re.match(r"\s*CREATE TABLE IF NOT EXISTS\s+(\w+)\s*\((.*)\)\s*$", create_stmt, _re.DOTALL)
+    if not m:
+        return None
+    table, body = m.group(1), m.group(2)
+    # Strip SQL line comments (data/schemas.py documents several columns
+    # with trailing "-- CALL | PUT | NO_TRADE"-style comments) BEFORE
+    # tokenizing -- otherwise a comment's own words get parsed as a bogus
+    # extra "column", since nothing else separates a comment from the real
+    # column that follows it on the next line.
+    body = "\n".join(line.split("--", 1)[0] for line in body.splitlines())
+    # Split on top-level commas only (paren-depth aware) -- a FOREIGN KEY
+    # line's own commas/parens (e.g. "FOREIGN KEY (signal_id) REFERENCES
+    # signals(id)") must not be split apart.
+    parts, depth, start = [], 0, 0
+    for i, ch in enumerate(body):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(body[start:i])
+            start = i + 1
+    parts.append(body[start:])
+
+    columns = []
+    for part in parts:
+        tokens = part.split()
+        if len(tokens) < 2 or tokens[0].upper() in ("FOREIGN", "PRIMARY", "UNIQUE", "CHECK", "CONSTRAINT"):
+            continue   # table-level constraint, not a column definition
+        columns.append((tokens[0], tokens[1]))   # (column name, base SQL type)
+    return table, columns
+
+
+def _ensure_columns_exist(raw_conn) -> None:
+    """Defensive migration, run once per connect: for every table this
+    project defines, adds any column missing from the LIVE table, without
+    touching existing data, rows, or constraints (a plain nullable `ADD
+    COLUMN IF NOT EXISTS`, never re-applying NOT NULL/DEFAULT/PRIMARY KEY).
+
+    Why this exists: `CREATE TABLE IF NOT EXISTS` is a complete no-op
+    whenever a table of that name already exists under this DB_SCHEMA --
+    whatever columns that table happened to have at the moment it was FIRST
+    created (whether from an older version of this project's own schema, or
+    a different project sharing the schema, like the 2026-12-28 QE
+    collision this module already tolerates for `trades`) are silently kept
+    forever, even as data/schemas.py keeps evolving. That exact mismatch
+    crashed register_model() in production (2026-12-28):
+    `UPDATE model_versions SET is_active = 0 WHERE symbol = ...` failed with
+    `psycopg.errors.UndefinedColumn: column "symbol" does not exist` against
+    a live `model_versions` table that had been sitting there without it --
+    and because nothing rolled back afterward (see _PgConnectionProxy.
+    execute's auto-rollback, added in the same fix), every later cycle's
+    storage calls kept failing the same way until the container restarted.
+
+    Every ALTER here is independently best-effort: a failure (e.g. a
+    same-named column already present with an incompatible type) is logged
+    and skipped, never raised -- this only closes gaps that are safe to
+    close, on every table this project defines, not just the one that has
+    already been observed to need it."""
+    import logging
+    logger = logging.getLogger("live_runner")
+    for stmt in SCHEMA_STATEMENTS_POSTGRES:
+        parsed = _column_definitions(stmt)
+        if parsed is None:
+            continue
+        table, columns = parsed
+        for col, base_type in columns:
+            with raw_conn.cursor() as cur:
+                cur.execute("SAVEPOINT ensure_col")
+                try:
+                    cur.execute(f'ALTER TABLE "{table}" ADD COLUMN IF NOT EXISTS "{col}" {base_type}')
+                    cur.execute("RELEASE SAVEPOINT ensure_col")
+                except Exception as exc:
+                    cur.execute("ROLLBACK TO SAVEPOINT ensure_col")
+                    logger.warning("Postgres schema setup: could not ensure column '%s.%s' exists "
+                                    "(likely a pre-existing column of an incompatible type) -- "
+                                    "continuing. Original error: %s", table, col, exc)
+
+
 def _connect_postgres(database_url: str):
     import psycopg
 
@@ -304,6 +413,7 @@ def _connect_postgres(database_url: str):
                     "storage functions) -- likely owned by another project sharing this "
                     "DB_SCHEMA ('%s'). Original error: %s", name or stmt[:60], schema, exc,
                 )
+    _ensure_columns_exist(raw_conn)
     raw_conn.commit()
     return _PgConnectionProxy(raw_conn)
 
