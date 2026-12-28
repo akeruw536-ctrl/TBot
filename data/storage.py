@@ -147,8 +147,9 @@ class _PgCursorProxy:
     @property
     def lastrowid(self):
         # psycopg has no .lastrowid (not every table has a RETURNING-able
-        # serial id fetched this way); only save_signal() relies on this,
-        # and it's rewritten with RETURNING id below in _PgConnectionProxy.
+        # serial id fetched this way); only save_signal()/save_trade() rely
+        # on this, and both are rewritten with RETURNING id below in
+        # _PgConnectionProxy.
         return getattr(self._cursor, "lastrowid", None)
 
     @property
@@ -178,9 +179,11 @@ class _PgConnectionProxy:
 
     def execute(self, sql, params=None):
         stripped = sql.strip()
-        if stripped.startswith("INSERT INTO signals (") and "RETURNING" not in stripped:
-            # save_signal() needs cur.lastrowid, which psycopg doesn't
-            # provide -- append RETURNING id and read it back explicitly.
+        if (stripped.startswith("INSERT INTO signals (") or stripped.startswith("INSERT INTO trades (")) \
+                and "RETURNING" not in stripped:
+            # save_signal()/save_trade() need cur.lastrowid, which psycopg
+            # doesn't provide -- append RETURNING id and read it back
+            # explicitly.
             cur = self._conn.cursor()
             cur.execute(sql.replace("?", "%s") + " RETURNING id", params if params is not None else ())
             row = cur.fetchone()
@@ -380,6 +383,51 @@ def save_signal(conn: sqlite3.Connection, **fields) -> int:
         f"INSERT INTO signals ({', '.join(cols)}) VALUES ({placeholders})", values
     )
     return cur.lastrowid
+
+
+def save_trade(conn: sqlite3.Connection, **fields) -> int:
+    """Inserts one row into `trades` the moment a trade is actually opened
+    (app/live_runner.py, right after a winning decision clears cross-symbol
+    arbitration) and returns the new row's id, so the caller can store it on
+    the in-memory ActiveTrade (engine/symbol_state.py's trade_row_id) and
+    pass it back to update_trade_result() once the trade settles.
+
+    This table previously had NO writer anywhere in the project -- every
+    other table (signals, runtime_state, monte_carlo_results, ...) was
+    written somewhere, but completed/open trades only ever lived in
+    runtime_state's JSON blob (for crash-resume) and in Deriv's own
+    reports UI, never queryable from Supabase. That is the specific gap
+    this function (and update_trade_result/update_trade_contract_id, below)
+    closes."""
+    cols = ("symbol", "signal_id", "mode", "direction", "entry_epoch", "entry_price",
+            "expiry_seconds", "direction_probability", "entry_quality", "regime_label",
+            "monte_carlo_probability", "contract_id")
+    values = tuple(fields.get(c) for c in cols)
+    placeholders = ", ".join("?" for _ in cols)
+    cur = conn.execute(
+        f"INSERT INTO trades ({', '.join(cols)}) VALUES ({placeholders})", values
+    )
+    return cur.lastrowid
+
+
+def update_trade_contract_id(conn: sqlite3.Connection, trade_id: int, contract_id: str) -> None:
+    """Fills in the broker's contract id once a real (demo/live) order is
+    accepted -- the trades row is inserted before order submission (so a
+    trade is recorded even if submission then fails), so this is always a
+    follow-up UPDATE rather than part of the original INSERT."""
+    conn.execute("UPDATE trades SET contract_id = ? WHERE id = ?", (contract_id, trade_id))
+
+
+def update_trade_result(conn: sqlite3.Connection, trade_id: int, exit_epoch: float,
+                         exit_price: float, result: str) -> None:
+    """Closes out a trades row once engine/pipeline.py:step() reports a
+    settlement for it. exit_epoch/exit_price come straight from the same
+    close_prices lookup step() already performed to compute won/pnl (see
+    its settlement dict), so this never re-derives or approximates them."""
+    conn.execute(
+        "UPDATE trades SET exit_epoch = ?, exit_price = ?, result = ? WHERE id = ?",
+        (exit_epoch, exit_price, result, trade_id),
+    )
 
 
 def save_runtime_state(conn, key: str, value: dict | None) -> None:
