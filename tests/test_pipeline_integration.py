@@ -13,6 +13,7 @@ from __future__ import annotations
 import time
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from app.pipeline_backtest import run_pipeline_backtest
@@ -71,3 +72,80 @@ def test_live_execution_refuses_outside_live_mode():
     assert cfg.mode != "live"
     with pytest.raises(RuntimeError):
         LiveExecution(client=None, cfg=cfg)
+
+
+def test_active_trade_settles_across_a_refetched_rolling_window():
+    """Regression test for a real live-deployment bug (2026-12-28): two
+    real trades (R_25, R_50) sat 'active' for 2+ hours and never settled.
+    Root cause: app/live_runner.py re-fetches a fixed-size ROLLING window
+    of the most recent candles from Deriv every cycle and passes
+    `t = len(window) - 1` into step() -- once the window first fills, that
+    index stays roughly constant forever regardless of how much wall-clock
+    time passes, so the old `t >= expiry_bar_index` check could never fire
+    again. This simulates exactly that: a trade opened against one window,
+    then checked again against a completely different, independently-built
+    window (same as a fresh Deriv fetch) whose epochs have advanced past
+    the trade's expiry -- it must settle on that first later check, not
+    stay blocked."""
+    from app.config import load_config
+    from data.historical import simulate_ticks, build_candles
+    from engine.pipeline import build_pipeline_artifacts, step
+    from engine.symbol_state import ActiveTrade, SymbolState
+    from features.technical import build_all_features
+    from models.production_model import train_production_model
+    from models.targets import build_labels
+    from risk.risk_manager import RiskManager, RiskState
+
+    cfg = load_config("config.yaml")
+    symbol = "R_10"
+
+    ticks = simulate_ticks(symbol, 4000 * 30, seed=1)
+    candles = {"1m": build_candles(ticks, "1m")}
+    base = candles["1m"]
+    feats = build_all_features(base)
+    labels = build_labels(base, {"h5": 5})
+    cols = [c for c in feats.columns if feats[c].dtype.kind in "fc" and c != "epoch"]
+    valid = feats.index.intersection(labels.dropna().index)
+    model = train_production_model(feats.loc[valid, cols].to_numpy(dtype=float),
+                                    labels.loc[valid, "direction_h5"].to_numpy(dtype=float),
+                                    cols, "h5", 5)
+    assert model is not None
+
+    risk_state = RiskState(session_start_balance=1000.0, current_balance=1000.0)
+    risk_mgr = RiskManager(fixed_stake=1.0, max_daily_loss_fraction=0.99,
+                            max_consecutive_losses=99, cooldown_seconds=0,
+                            max_concurrent_trades_per_symbol=1)
+    state = SymbolState(symbol=symbol, candles_by_tf={}, base_timeframe="1m", risk_state=risk_state)
+
+    artifacts = build_pipeline_artifacts(candles, "1m", "h5", 5, model)
+    t0 = len(artifacts.merged_feats) - 1
+    entry_epoch = float(artifacts.merged_feats["epoch"].iloc[t0])
+    bar_secs = 60.0
+    state.active_trade = ActiveTrade(symbol=symbol, direction="CALL",
+                                      entry_bar_index=t0, expiry_bar_index=t0 + 30,
+                                      entry_epoch=entry_epoch, expiry_epoch=entry_epoch + 30 * bar_secs,
+                                      stake=1.0)
+
+    # A brand-new, independently-fetched window (different seed = a
+    # different object entirely, like a real fresh Deriv response) whose
+    # epochs have been shifted to land after the trade's expiry.
+    ticks2 = simulate_ticks(symbol, 4000 * 30, seed=999)
+    candles2 = {"1m": build_candles(ticks2, "1m")}
+    base2 = candles2["1m"].copy()
+    shift = (entry_epoch + 35 * bar_secs) - float(base2["epoch"].iloc[-1])
+    base2["epoch"] = base2["epoch"] + shift
+    base2["time"] = pd.to_datetime(base2["epoch"], unit="s", utc=True)
+    candles2["1m"] = base2
+
+    artifacts2 = build_pipeline_artifacts(candles2, "1m", "h5", 5, model)
+    t = len(artifacts2.merged_feats) - 1
+    close_prices = base2["close"].to_numpy()
+
+    decision, settlement = step(symbol, t, artifacts2, state, risk_mgr, "paper", cfg, close_prices,
+                                 model_versions={"ml": model.version_tag}, seed=1)
+
+    assert settlement is not None, (
+        "Trade did not settle against a freshly-refetched later window -- "
+        "the rolling-window settlement bug may have regressed."
+    )
+    assert state.active_trade is None, "Settled trade must clear active_trade (symbol must be free to trade again)."
