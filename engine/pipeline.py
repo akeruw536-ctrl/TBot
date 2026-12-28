@@ -139,15 +139,23 @@ def build_pipeline_artifacts(candles_by_tf: dict[str, pd.DataFrame], base_timefr
     if len(ml_feature_cols) != len(production_model.feature_cols):
         missing = set(production_model.feature_cols) - set(ml_feature_cols)
         raise ValueError(f"production_model expects columns not present in merged_feats: {missing}")
+    # Was a `for t in range(len(merged_feats))` loop calling
+    # predict_proba_row once per row (~4000 individual sklearn predict_proba
+    # calls per symbol per cycle at the live ROLLING_WINDOW_BARS size) --
+    # predict_proba_batch does the exact same per-row computation in one
+    # vectorized call. See its docstring for the production incident this
+    # was part of.
     X_full = merged_feats[ml_feature_cols].to_numpy(dtype=float)
+    batch_proba = production_model.predict_proba_batch(X_full)   # (n_rows, n_classes), columns in model.classes_ order
+    class_to_col = {int(c): i for i, c in enumerate(production_model.model.classes_)}
+    valid_mask = ~np.isnan(X_full).any(axis=1)
+    # Matches the old per-row dict's `.get(1, 0.0)` / `.get(-1, 0.0)` exactly:
+    # a row with usable (non-NaN) features always gets a real number -- 0.0
+    # if that class simply isn't one the model learned -- and only a row
+    # with NaN features stays NaN.
     ml_proba = np.full((len(merged_feats), 2), np.nan)
-    for t in range(len(merged_feats)):
-        if np.isnan(X_full[t]).any():
-            continue
-        proba = production_model.predict_proba_row(X_full[t])
-        if proba:
-            ml_proba[t, 0] = proba.get(1, 0.0)
-            ml_proba[t, 1] = proba.get(-1, 0.0)
+    ml_proba[valid_mask, 0] = batch_proba[valid_mask, class_to_col[1]] if 1 in class_to_col else 0.0
+    ml_proba[valid_mask, 1] = batch_proba[valid_mask, class_to_col[-1]] if -1 in class_to_col else 0.0
     p_up = pd.Series(np.nan_to_num(ml_proba[:, 0], nan=0.0), index=merged_feats.index)
     p_down = pd.Series(np.nan_to_num(ml_proba[:, 1], nan=0.0), index=merged_feats.index)
     evidence_sources["ml"] = ml_proba_to_evidence(p_up, p_down)
