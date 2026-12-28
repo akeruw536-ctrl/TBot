@@ -17,4 +17,11 @@ PyYAML>=6.0
 websockets>=12.0
 httpx>=0.27
 
+# Optional: only imported (data/storage.py:_connect_postgres) when the
+# DATABASE_URL environment variable is set. If it's unset, storage falls
+# back to the SQLite path and this package is never touched -- but Railway
+# builds the full requirements.txt regardless, so it's listed unconditionally
+# rather than as an extra.
+psycopg[binary]>=3.1
+
 pytest>=8.0
