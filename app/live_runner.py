@@ -42,7 +42,8 @@ import pandas as pd
 from dataclasses import asdict
 
 from app.config import load_config, require_live_opt_in
-from data.storage import connect_configured, save_runtime_state, load_runtime_state
+from data.storage import (connect_configured, save_runtime_state, load_runtime_state,
+                           save_trade, update_trade_result, update_trade_contract_id)
 from decision.trade_decision import decide_trade
 from engine.pipeline import build_pipeline_artifacts, step, PipelineArtifacts
 from engine.symbol_state import ActiveTrade, SymbolState
@@ -167,10 +168,14 @@ async def _evaluate_symbol(rt: _SymbolRuntime, client: DerivClient | None, cfg, 
                             base_timeframe: str, primary_horizon_name: str, primary_horizon_bars: int,
                             risk_manager: RiskManager, db_conn, execution_delay_bars: int = 0):
     """Runs one symbol's fetch -> (re)train -> pipeline -> step() cycle and
-    returns (decision_or_None, settlement_or_None, candle_epoch_or_None).
-    Returns (None, None, None) if there's no new closed candle for this
-    symbol yet, or data/model isn't ready -- the caller treats that as
-    "nothing to arbitrate for this symbol this round," not an error."""
+    returns (decision_or_None, settlement_or_None, candle_epoch_or_None,
+    entry_price_or_None). Returns (None, None, None, None) if there's no new
+    closed candle for this symbol yet, or data/model isn't ready -- the
+    caller treats that as "nothing to arbitrate for this symbol this
+    round," not an error. entry_price is just the latest known close (the
+    same bar the decision was made on); it's carried back so a winning
+    decision can be persisted (save_trade, below) with a real entry price
+    without re-fetching anything."""
     symbol = rt.symbol
     t0 = time.monotonic()
     if client is not None:
@@ -184,11 +189,11 @@ async def _evaluate_symbol(rt: _SymbolRuntime, client: DerivClient | None, cfg, 
     base_candles = candles_by_tf[base_timeframe]
     if base_candles.empty:
         logger.warning("%s: no candle data returned.", symbol)
-        return None, None, None
+        return None, None, None, None
 
     latest_epoch = float(base_candles["epoch"].iloc[-1])
     if latest_epoch == rt.last_seen_epoch:
-        return None, None, None   # no new closed candle for THIS symbol yet
+        return None, None, None, None   # no new closed candle for THIS symbol yet
     rt.last_seen_epoch = latest_epoch
     rt.state.candles_by_tf = candles_by_tf
 
@@ -219,7 +224,7 @@ async def _evaluate_symbol(rt: _SymbolRuntime, client: DerivClient | None, cfg, 
     t_train = time.monotonic()
     if rt.production_model is None:
         logger.warning("%s: no production model available yet.", symbol)
-        return None, None, None
+        return None, None, None, None
 
     artifacts = await asyncio.to_thread(build_pipeline_artifacts, candles_by_tf, base_timeframe,
                                          primary_horizon_name, primary_horizon_bars, rt.production_model)
@@ -234,6 +239,28 @@ async def _evaluate_symbol(rt: _SymbolRuntime, client: DerivClient | None, cfg, 
     rt.cycle += 1
     t_done = time.monotonic()
 
+    # Close out this trade's `trades` row the moment it settles. trade_row_id
+    # is None for a trade that was never successfully persisted when it
+    # opened (storage hiccup, or a trade already in flight from before this
+    # column existed) -- settlement itself must never be skipped or blocked
+    # on that, so this is purely a best-effort storage write layered on top.
+    if settlement is not None and settlement.get("trade_row_id") is not None:
+        try:
+            # settlement's own expiry_epoch/exit_price (not rt.state.active_
+            # trade, which step() may already have overwritten with a BRAND
+            # NEW trade opened on this very call, immediately after settling
+            # the old one -- reading state here would silently attribute the
+            # new trade's expiry to the one that just closed).
+            update_trade_result(db_conn, settlement["trade_row_id"],
+                                 exit_epoch=settlement["expiry_epoch"],
+                                 exit_price=settlement["exit_price"],
+                                 result="WIN" if settlement["won"] else "LOSS")
+            db_conn.commit()
+        except Exception:
+            logger.exception("%s: failed to persist trade settlement to storage (trade_row_id=%s) -- "
+                              "in-memory risk/settlement accounting is unaffected.",
+                              symbol, settlement["trade_row_id"])
+
     # Timing visibility: this is what turns "it stalled" into a diagnosis
     # instead of a guess. Logged whenever a symbol's cycle takes longer than
     # the poll interval, which is itself the signal that something is slower
@@ -242,7 +269,7 @@ async def _evaluate_symbol(rt: _SymbolRuntime, client: DerivClient | None, cfg, 
     if total_s > 5.0:
         logger.info("%s: cycle took %.1fs (fetch=%.1fs, train=%.1fs, pipeline=%.1fs)",
                      symbol, total_s, fetch_s, train_s, pipeline_s)
-    return decision, settlement, latest_epoch
+    return decision, settlement, latest_epoch, float(close_prices[-1])
 
 
 def _select_winners(candidates: list, runtimes: dict, max_concurrent_open_trades: int) -> tuple[list, int]:
@@ -376,10 +403,10 @@ async def run_live(symbols: list[str] | None = None, timeframes: list[str] | Non
 
     while True:
         try:
-            candidates = []   # (prob_itm, consensus_strength, symbol, decision, settlement)
+            candidates = []   # (prob_itm, consensus_strength, symbol, decision, settlement, entry_price)
             for sym in symbols:
                 try:
-                    decision, settlement, epoch = await _evaluate_symbol(
+                    decision, settlement, epoch, entry_price = await _evaluate_symbol(
                         runtimes[sym], client, cfg, timeframes, base_timeframe,
                         primary_horizon_name, primary_horizon_bars, risk_manager, db_conn,
                     )
@@ -397,7 +424,7 @@ async def run_live(symbols: list[str] | None = None, timeframes: list[str] | Non
                     prob_itm = decision.selected_expiry_prob_itm
                     if prob_itm != prob_itm:   # NaN guard -- never arbitrate on a missing probability
                         prob_itm = 0.0
-                    candidates.append((prob_itm, decision.consensus_strength, sym, decision, settlement))
+                    candidates.append((prob_itm, decision.consensus_strength, sym, decision, settlement, entry_price))
                 else:
                     decision_logger.log(decision)
                     # One-line heartbeat even for NO_TRADE: without this, an
@@ -425,7 +452,7 @@ async def run_live(symbols: list[str] | None = None, timeframes: list[str] | Non
             winners, already_open = _select_winners(candidates, runtimes, MAX_CONCURRENT_OPEN_TRADES)
             winner_symbols = {c[2] for c in winners}
 
-            for prob_itm, consensus, sym, decision, _settlement in candidates:
+            for prob_itm, consensus, sym, decision, _settlement, _entry_price in candidates:
                 is_winner = sym in winner_symbols
                 decision.reason_factors["cross_symbol_arbitration"] = {
                     "evaluated_symbols": [c[2] for c in candidates],
@@ -443,11 +470,52 @@ async def run_live(symbols: list[str] | None = None, timeframes: list[str] | Non
                 if not is_winner:
                     _revert_unexecuted_trade(runtimes[sym], risk_manager)
 
-            for prob_itm, consensus, sym, winner_decision, _settlement in winners:
+            for prob_itm, consensus, sym, winner_decision, _settlement, entry_price in winners:
+                # Persist the opened trade BEFORE order submission, so a
+                # record exists even if submission then fails (the existing
+                # fail-safe below deliberately doesn't revert the ActiveTrade
+                # in that case either -- "the order may have partially gone
+                # through"). This is the previously-missing writer for the
+                # `trades` table: every other table had one, this one never
+                # did, so Supabase's trades table stayed permanently empty
+                # no matter how many trades Deriv's own reports showed.
+                trade_row_id = None
+                try:
+                    bar_secs = TIMEFRAME_SECONDS.get(base_timeframe, 60)
+                    expiry_seconds = (int(winner_decision.selected_expiry_bars * bar_secs)
+                                       if winner_decision.selected_expiry_bars else None)
+                    active = runtimes[sym].state.active_trade
+                    trade_row_id = save_trade(
+                        db_conn, symbol=sym, signal_id=None, mode=cfg.mode,
+                        direction=winner_decision.direction,
+                        entry_epoch=active.entry_epoch if active is not None else winner_decision.epoch,
+                        entry_price=entry_price, expiry_seconds=expiry_seconds,
+                        direction_probability=winner_decision.consensus_strength,
+                        entry_quality=winner_decision.entry_quality_score,
+                        regime_label=winner_decision.regime_label,
+                        monte_carlo_probability=winner_decision.selected_expiry_prob_itm,
+                        contract_id=None,
+                    )
+                    db_conn.commit()
+                    if active is not None:
+                        active.trade_row_id = trade_row_id
+                except Exception:
+                    logger.exception("%s: failed to persist opened trade to storage -- continuing "
+                                      "(in-memory trade tracking and risk accounting are unaffected; "
+                                      "this trade just won't have a trades-table row to settle later).",
+                                      sym)
+
                 if not isinstance(execution, PaperExecution):
                     try:
                         order = await execution.submit(winner_decision)
                         logger.info("Order submitted for %s: contract_id=%s", sym, order.broker_contract_id)
+                        if trade_row_id is not None:
+                            try:
+                                update_trade_contract_id(db_conn, trade_row_id, order.broker_contract_id)
+                                db_conn.commit()
+                            except Exception:
+                                logger.exception("%s: failed to record contract_id on trade row %s",
+                                                  sym, trade_row_id)
                     except Exception:
                         logger.exception("%s: order submission failed -- NOT retrying automatically (fail-safe), "
                                           "but NOT reverting its ActiveTrade/risk reservation either: the order may "
