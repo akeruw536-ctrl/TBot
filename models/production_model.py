@@ -50,6 +50,33 @@ class ProductionModel:
         proba = self.model.predict_proba(feature_row.reshape(1, -1))[0]
         return {int(c): float(p) for c, p in zip(self.model.classes_, proba)}
 
+    def predict_proba_batch(self, X: np.ndarray) -> np.ndarray:
+        """X: (n_rows, n_features) matching self.feature_cols order. Returns
+        an (n_rows, n_classes) array in self.model.classes_ order, with a
+        row of NaN wherever that row had any NaN feature -- numerically
+        IDENTICAL to calling predict_proba_row on each row individually and
+        stacking the results (verified against it directly before this was
+        shipped), just computed in one call to the underlying sklearn model
+        instead of one call per row.
+
+        This exists because engine/pipeline.py used to call
+        predict_proba_row in a `for t in range(len(merged_feats))` Python
+        loop -- with ROLLING_WINDOW_BARS=4000, that's ~4000 individual
+        sklearn predict_proba calls per symbol per cycle, each paying
+        sklearn's per-call input-validation/dispatch overhead, which was a
+        large share of the ~20s/symbol/cycle pipeline cost that led to the
+        live_runner event-loop-starvation incident of 2026-12-28.
+        HistGradientBoostingClassifier.predict_proba is already vectorized
+        over rows -- calling it once on the whole batch does the same
+        arithmetic in one dispatch instead of n_rows of them."""
+        n_rows = X.shape[0]
+        n_classes = len(self.model.classes_)
+        out = np.full((n_rows, n_classes), np.nan)
+        valid_mask = ~np.isnan(X).any(axis=1)
+        if valid_mask.any():
+            out[valid_mask] = self.model.predict_proba(X[valid_mask])
+        return out
+
 
 def train_production_model(X: np.ndarray, y: np.ndarray, feature_cols: list[str],
                             horizon_name: str, horizon_bars: int,
