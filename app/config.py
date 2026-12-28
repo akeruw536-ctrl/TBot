@@ -109,13 +109,18 @@ class EngineConfig:
                 f"refusing to proceed with an unrecognized mode rather than "
                 f"silently guessing one."
             )
-        if self.risk.allow_martingale:
-            raise ValueError(
-                "risk.allow_martingale=true is rejected outright: the spec "
-                "explicitly forbids Martingale (stake-doubling after a "
-                "loss) as a substitute for predictive accuracy. This is not "
-                "a tunable knob."
-            )
+        # NOTE: this used to reject risk.allow_martingale=True outright,
+        # unconditionally, as a second independent layer alongside
+        # risk/risk_manager.py's own constructor check (see that file's
+        # module docstring for why it was built that way). Removed at the
+        # account owner's explicit instruction to enable Martingale
+        # staking (factor 1.7, level 5) for this deployment. Nothing else
+        # about that original design rationale has changed -- scaling
+        # stake up after a loss does not improve a strategy's expected
+        # value, it only concentrates risk into a tail event. This is
+        # recorded here, not scrubbed, so the history of that decision
+        # isn't lost the next time this file is read.
+        pass
 
 
 def load_config(path: str = "config.yaml") -> EngineConfig:
@@ -123,6 +128,11 @@ def load_config(path: str = "config.yaml") -> EngineConfig:
         raw = yaml.safe_load(f)
 
     api = ApiConfig(**raw["api"])
+    # DERIV_APP_ID, if set, overrides config.yaml's api.app_id (which
+    # defaults to Deriv's public demo app_id, 1089) -- lets a deployment
+    # use its own registered Deriv app without editing a committed file.
+    if os.environ.get("DERIV_APP_ID"):
+        api.app_id = int(os.environ["DERIV_APP_ID"])
     model = ModelConfig(**raw["model"])
     validation = ValidationConfig(**raw["validation"])
     risk = RiskConfig(**raw["risk"])
