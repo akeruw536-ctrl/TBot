@@ -39,11 +39,13 @@ import time
 import numpy as np
 import pandas as pd
 
+from dataclasses import asdict
+
 from app.config import load_config, require_live_opt_in
-from data.storage import connect, init_db
+from data.storage import connect_configured, save_runtime_state, load_runtime_state
 from decision.trade_decision import decide_trade
 from engine.pipeline import build_pipeline_artifacts, step, PipelineArtifacts
-from engine.symbol_state import SymbolState
+from engine.symbol_state import ActiveTrade, SymbolState
 from execution.adapters import PaperExecution, DemoExecution, LiveExecution
 from execution.deriv_api import build_client_from_config, DerivClient
 from models.production_model import train_production_model
@@ -58,8 +60,21 @@ logger = logging.getLogger("live_runner")
 
 ROLLING_WINDOW_BARS = int(os.environ.get("ROLLING_WINDOW_BARS", "4000"))
 RETRAIN_EVERY_N_CYCLES = int(os.environ.get("RETRAIN_EVERY_N_CYCLES", "200"))
+# DB_PATH is only the SQLite fallback path now -- connect_configured() (see
+# data/storage.py) uses Postgres instead, on Railway's ephemeral filesystem,
+# the DATABASE_URL + DB_SCHEMA environment variables, so every restart and
+# redeploy doesn't lose the model registry, decision history, and (new)
+# in-flight risk/trade state.
 DB_PATH = os.environ.get("DB_PATH", "data/live_state.sqlite3")
 STAKE = float(os.environ.get("FIXED_STAKE", "1.0"))
+# How many symbols may be trading simultaneously, account-wide. Each
+# individual symbol is still capped at ONE open trade at a time (config.yaml's
+# risk.max_concurrent_trades_per_symbol, enforced by engine/pipeline.py's
+# active-trade block) -- this is a SEPARATE, cross-symbol cap: each cycle,
+# of the symbols without an already-open trade, the top-N by
+# selected_expiry_prob_itm get executed, where N is whatever's left of this
+# budget after subtracting trades already open from previous cycles.
+MAX_CONCURRENT_OPEN_TRADES = int(os.environ.get("MAX_CONCURRENT_OPEN_TRADES", "3"))
 STARTING_BALANCE = float(os.environ.get("ASSUMED_STARTING_BALANCE", "1000.0"))
 
 # Martingale staking, enabled only if BOTH are set to meaningful values
@@ -194,6 +209,40 @@ async def _evaluate_symbol(rt: _SymbolRuntime, client: DerivClient | None, cfg, 
     return decision, settlement, latest_epoch
 
 
+def _select_winners(candidates: list, runtimes: dict, max_concurrent_open_trades: int) -> tuple[list, int]:
+    """Of this round's candidates (already sorted best-first by
+    (prob_itm, consensus_strength)), picks which ones actually get executed,
+    respecting an account-wide concurrency cap: candidates whose symbol
+    already carries a settled-but-not-yet-evaluated-this-round active trade
+    don't count here (they never become candidates in the first place --
+    engine/pipeline.py's active-trade block returns NO_TRADE for them), so
+    "already open" is exactly the OTHER symbols' active trades. Returns
+    (winners, already_open_count)."""
+    candidate_symbols = {c[2] for c in candidates}
+    already_open = sum(1 for sym, rt in runtimes.items()
+                        if sym not in candidate_symbols and rt.state.active_trade is not None)
+    slots_available = max(0, max_concurrent_open_trades - already_open)
+    return candidates[:slots_available], already_open
+
+
+def _persist_runtime_state(db_conn, shared_risk_state: RiskState, runtimes: dict) -> None:
+    """Writes the shared RiskState and every symbol's active_trade (or None)
+    back to storage every cycle, so a restart/redeploy resumes instead of
+    silently forgetting an in-flight trade or resetting daily-loss/
+    Martingale counters. Best-effort: a storage hiccup here must not take
+    down the trading loop itself (same fail-safe posture as the order-
+    submission error handling below)."""
+    try:
+        save_runtime_state(db_conn, "risk_state", asdict(shared_risk_state))
+        for sym, rt in runtimes.items():
+            trade = rt.state.active_trade
+            save_runtime_state(db_conn, f"active_trade:{sym}", asdict(trade) if trade is not None else None)
+        db_conn.commit()
+    except Exception:
+        logger.exception("Failed to persist runtime state this cycle -- continuing without it "
+                          "(a restart before the next successful persist would resume from stale state).")
+
+
 def _revert_unexecuted_trade(rt: _SymbolRuntime, risk_manager: RiskManager) -> None:
     """Undoes step()'s trade-registration side effects for a symbol whose
     candidate trade was NOT the highest-probability one this round (spec:
@@ -218,8 +267,7 @@ async def run_live(symbols: list[str] | None = None, timeframes: list[str] | Non
     if base_timeframe not in timeframes:
         timeframes = [base_timeframe] + timeframes
 
-    init_db(DB_PATH)
-    db_conn = connect(DB_PATH)
+    db_conn = connect_configured(DB_PATH)
 
     client = build_client_from_config(cfg, logger) if cfg.mode != "research" else None
     if client is not None:
@@ -249,11 +297,46 @@ async def run_live(symbols: list[str] | None = None, timeframes: list[str] | Non
     # new entries on every OTHER symbol too (decision/trade_decision.py's
     # risk gate reads this same shared object).
     shared_risk_state = RiskState(session_start_balance=STARTING_BALANCE, current_balance=STARTING_BALANCE)
-    runtimes = {sym: _SymbolRuntime(sym, base_timeframe, shared_risk_state) for sym in symbols}
 
-    logger.info("Starting live loop for %s (mode=%s). Trading the symbol with the highest "
-                "selected_expiry_prob_itm each round; all others are evaluated but not acted on. "
-                "Polling every %.1fs for new %s candles.", symbols, cfg.mode, poll_interval_seconds, base_timeframe)
+    # Resume instead of starting blank, if this process has run before and
+    # persisted state is available (only possible with a real DATABASE_URL
+    # -- Railway's container filesystem is wiped on every restart/redeploy,
+    # so the SQLite fallback can't survive this across deploys, only across
+    # in-process restarts that happen to reuse the same disk). A restart
+    # mid-trade with state thrown away would otherwise silently forget an
+    # order it placed moments earlier, or reset daily-loss/Martingale
+    # counters exactly when they matter most (after a string of losses).
+    saved_risk_state = load_runtime_state(db_conn, "risk_state")
+    if saved_risk_state is not None:
+        try:
+            shared_risk_state = RiskState(**saved_risk_state)
+            logger.info("Resumed RiskState from persisted storage: trades_today=%d, "
+                        "consecutive_losses=%d, martingale_streak=%d, halted=%s, balance=%.4f",
+                        shared_risk_state.trades_today, shared_risk_state.consecutive_losses,
+                        shared_risk_state.martingale_streak, shared_risk_state.halted,
+                        shared_risk_state.current_balance)
+        except TypeError:
+            logger.warning("Persisted risk_state didn't match the current RiskState shape "
+                            "(likely a code change) -- starting a fresh RiskState instead.")
+
+    runtimes = {sym: _SymbolRuntime(sym, base_timeframe, shared_risk_state) for sym in symbols}
+    for sym, rt in runtimes.items():
+        saved_trade = load_runtime_state(db_conn, f"active_trade:{sym}")
+        if saved_trade is not None:
+            try:
+                rt.state.active_trade = ActiveTrade(**saved_trade)
+                logger.info("%s: resumed in-flight trade from persisted storage (direction=%s, "
+                            "expiry_epoch=%.0f).", sym, rt.state.active_trade.direction,
+                            rt.state.active_trade.expiry_epoch)
+            except TypeError:
+                logger.warning("%s: persisted active_trade didn't match the current ActiveTrade "
+                                "shape -- ignoring it (this symbol starts free to trade).", sym)
+
+    logger.info("Starting live loop for %s (mode=%s). Up to %d symbols may trade concurrently "
+                "(account-wide cap); each round, of the symbols currently free to trade, the "
+                "top ones by selected_expiry_prob_itm fill whatever budget remains -- the rest "
+                "are evaluated but not acted on. Polling every %.1fs for new %s candles.",
+                symbols, cfg.mode, MAX_CONCURRENT_OPEN_TRADES, poll_interval_seconds, base_timeframe)
 
     while True:
         try:
@@ -292,37 +375,50 @@ async def run_live(symbols: list[str] | None = None, timeframes: list[str] | Non
                                 decision.reason)
 
             if not candidates:
+                # Still persist even on a quiet (all-NO_TRADE) round:
+                # settlement of a previously open trade can happen on ANY
+                # round, including one where nothing new qualifies to
+                # trade, and that cleared active_trade / updated risk_state
+                # must not be lost if the process restarts before the next
+                # round that does produce a candidate.
+                _persist_runtime_state(db_conn, shared_risk_state, runtimes)
                 await asyncio.sleep(poll_interval_seconds)
                 continue
 
             candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
-            winner_prob, winner_consensus, winner_symbol, winner_decision, _ = candidates[0]
+            winners, already_open = _select_winners(candidates, runtimes, MAX_CONCURRENT_OPEN_TRADES)
+            winner_symbols = {c[2] for c in winners}
 
             for prob_itm, consensus, sym, decision, _settlement in candidates:
-                is_winner = sym == winner_symbol
+                is_winner = sym in winner_symbols
                 decision.reason_factors["cross_symbol_arbitration"] = {
                     "evaluated_symbols": [c[2] for c in candidates],
-                    "selected_symbol": winner_symbol,
+                    "selected_symbols": sorted(winner_symbols),
+                    "already_open_before_this_round": already_open,
+                    "max_concurrent_open_trades": MAX_CONCURRENT_OPEN_TRADES,
                     "this_symbol_prob_itm": prob_itm,
-                    "winner_prob_itm": winner_prob,
                     "acted_on": is_winner,
                 }
                 decision_logger.log(decision)
                 logger.info("\n" + format_decision_block(decision) +
-                            (f"\n[ARBITRATION] winner={winner_symbol} (prob_itm={winner_prob:.3f}) "
+                            (f"\n[ARBITRATION] top {len(winners)}/{len(candidates)} candidates selected "
+                             f"({already_open} already open, budget={MAX_CONCURRENT_OPEN_TRADES}) "
                              f"-- {'EXECUTING' if is_winner else 'not acted on, reverting reservation'}"))
                 if not is_winner:
                     _revert_unexecuted_trade(runtimes[sym], risk_manager)
 
-            if not isinstance(execution, PaperExecution):
-                try:
-                    order = await execution.submit(winner_decision)
-                    logger.info("Order submitted for %s: contract_id=%s", winner_symbol, order.broker_contract_id)
-                except Exception:
-                    logger.exception("%s: order submission failed -- NOT retrying automatically (fail-safe), "
-                                      "but NOT reverting its ActiveTrade/risk reservation either: the order may "
-                                      "have partially gone through. Settlement polling will reconcile this.",
-                                      winner_symbol)
+            for prob_itm, consensus, sym, winner_decision, _settlement in winners:
+                if not isinstance(execution, PaperExecution):
+                    try:
+                        order = await execution.submit(winner_decision)
+                        logger.info("Order submitted for %s: contract_id=%s", sym, order.broker_contract_id)
+                    except Exception:
+                        logger.exception("%s: order submission failed -- NOT retrying automatically (fail-safe), "
+                                          "but NOT reverting its ActiveTrade/risk reservation either: the order may "
+                                          "have partially gone through. Settlement polling will reconcile this.",
+                                          sym)
+
+            _persist_runtime_state(db_conn, shared_risk_state, runtimes)
 
         except Exception:
             logger.exception("Live loop iteration failed -- backing off and retrying.")
