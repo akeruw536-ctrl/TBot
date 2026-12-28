@@ -1,0 +1,277 @@
+"""
+The single authoritative decision pipeline (spec section 5). Every mode
+(research, paper, demo) is meant to call into THIS module rather than
+re-implementing the cascade -- app/backtest_runner.py's older inline version
+predates this and should be considered superseded by
+`run_pipeline_backtest()` below for any new work.
+
+Pipeline, matching spec section 5's diagram:
+
+  market data -> market state -> multi-timeframe state -> feature generation
+  -> regime classification -> independent evidence engines -> model
+  predictions -> calibration -> uncertainty estimation -> signal fusion
+  -> entry quality -> anomaly detection -> structural obstacle analysis
+  -> conditional Monte Carlo -> duration selection -> trade decision
+  -> risk controls -> execution
+
+ACTIVE-TRADE FIX (spec section 22): this is the one place that owns
+`SymbolState.active_trade`. No decision is made for a symbol while a trade
+opened on it is still open -- the previous architecture (app/
+backtest_runner.py) registered and settled a trade within the SAME loop
+iteration it was opened, which meant `max_concurrent_trades_per_symbol`
+never actually blocked anything in practice (by the time the next bar was
+evaluated, the count was already back to zero). Here, `step()` checks
+`active_trade` FIRST, before running any evidence/fusion/Monte Carlo work
+for that bar, and only settles + clears it once the bar index reaches the
+trade's actual expiry.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+
+from app.config import EngineConfig
+from decision.trade_decision import decide_trade
+from decision.trade_object import TradeDecision
+from engine.symbol_state import ActiveTrade, SymbolState
+from evidence.analogue_evidence import analogue_to_evidence
+from evidence.ml_evidence import ml_proba_to_evidence
+from evidence.momentum_evidence import compute_momentum_evidence
+from evidence.price_action_evidence import build_price_action_evidence
+from evidence.structure_evidence import compute_structure_evidence
+from evidence.trend_evidence import compute_trend_evidence
+from evidence.volatility_evidence import compute_volatility_evidence
+from features.multi_timeframe import build_multi_timeframe_features
+from fusion.anomaly import build_anomaly_scores
+from fusion.entry_quality import score_entry_quality
+from fusion.fusion import CALL, NO_TRADE, PUT, fuse_multi_evidence
+from fusion.uncertainty import compute_ensemble_uncertainty
+from models.production_model import ProductionModel
+from models.statistical import build_statistical_pattern_features
+from models.structural_targets import build_structural_obstacles
+from models.targets import build_labels
+from monte_carlo.conditional import simulate_conditional_outcomes
+from monte_carlo.expiry_selector import select_robust_expiry
+from regime.classifier import classify_regime
+from risk.risk_manager import RiskManager, RiskState
+
+
+def extract_timeframe_view(merged_feats: pd.DataFrame, suffix: str) -> pd.DataFrame:
+    """Pulls one higher timeframe's columns back out of an MTF-merged table
+    (reversing the `__{tf}` suffixing in features/multi_timeframe.py) so the
+    plain evidence engines -- written against base-timeframe column names --
+    can be reused unmodified against a higher timeframe's view."""
+    suffix_tag = f"__{suffix}"
+    cols = {c: c[: -len(suffix_tag)] for c in merged_feats.columns if c.endswith(suffix_tag)}
+    view = merged_feats[list(cols.keys())].rename(columns=cols)
+    view["epoch"] = merged_feats["epoch"]
+    return view
+
+
+@dataclass
+class PipelineArtifacts:
+    """Everything precomputed ONCE over the full history for a symbol --
+    vectorized work that doesn't depend on where in the sequence a decision
+    is being made. Only the per-bar loop (active-trade check, Monte Carlo,
+    risk-manager state) is genuinely sequential."""
+    merged_feats: pd.DataFrame
+    regimes: pd.DataFrame
+    stat_feats: pd.DataFrame
+    anomaly: pd.DataFrame
+    obstacles: pd.DataFrame
+    fusion: pd.DataFrame
+    evidence_sources: dict[str, pd.DataFrame]
+    labels: pd.DataFrame
+    feature_cols: list[str]
+
+
+def build_pipeline_artifacts(candles_by_tf: dict[str, pd.DataFrame], base_timeframe: str,
+                              primary_horizon_name: str, primary_horizon_bars: int,
+                              production_model: ProductionModel,
+                              correlation_window: int = 500) -> PipelineArtifacts:
+    merged_feats = build_multi_timeframe_features(candles_by_tf, base_timeframe)
+    labels = build_labels(candles_by_tf[base_timeframe], {primary_horizon_name: primary_horizon_bars})
+    feature_cols = [c for c in merged_feats.columns if merged_feats[c].dtype.kind in "fc" and c != "epoch"]
+
+    regimes = classify_regime(merged_feats)
+    stat_feats = build_statistical_pattern_features(
+        merged_feats, labels, f"future_return_{primary_horizon_name}", primary_horizon_bars,
+        feature_cols=feature_cols[:15], k=20, refit_every=300, min_history=600,
+    )
+    anomaly = build_anomaly_scores(merged_feats, feature_cols=feature_cols[:20], refit_every=300, min_history=600)
+    obstacles = build_structural_obstacles(merged_feats)
+
+    # Base-timeframe evidence.
+    evidence_sources = {
+        "structure": compute_structure_evidence(merged_feats),
+        "trend": compute_trend_evidence(merged_feats),
+        "momentum": compute_momentum_evidence(merged_feats),
+        "price_action": build_price_action_evidence(
+            merged_feats, labels[f"future_return_{primary_horizon_name}"], min_history=600, refit_every=300),
+    }
+    # Higher-timeframe evidence -- this is what makes MTF structurally part
+    # of the decision, not just extra columns buried in one ML model.
+    for tf in candles_by_tf:
+        if tf in (base_timeframe, "tick"):
+            continue
+        tf_view = extract_timeframe_view(merged_feats, tf)
+        if "adx" in tf_view.columns:
+            evidence_sources[f"trend_{tf}"] = compute_trend_evidence(tf_view)
+        if "structure_state" in tf_view.columns:
+            evidence_sources[f"structure_{tf}"] = compute_structure_evidence(tf_view)
+
+    volatility_evidence = compute_volatility_evidence(merged_feats)
+
+    # IMPORTANT: use the production model's OWN recorded feature_cols here,
+    # not the pipeline's locally-computed `feature_cols` -- they can
+    # legitimately differ (e.g. a model trained on base-timeframe-only
+    # columns vs. this pipeline's full MTF-merged set), and feeding a model
+    # a differently-shaped/ordered vector than it was trained on is a
+    # silent-crash-or-worse bug, not a design choice. This was caught
+    # exactly that way: a ValueError from sklearn on a column-count mismatch
+    # the first time MTF features and a base-only-trained model were run
+    # together end to end.
+    ml_feature_cols = [c for c in production_model.feature_cols if c in merged_feats.columns]
+    if len(ml_feature_cols) != len(production_model.feature_cols):
+        missing = set(production_model.feature_cols) - set(ml_feature_cols)
+        raise ValueError(f"production_model expects columns not present in merged_feats: {missing}")
+    X_full = merged_feats[ml_feature_cols].to_numpy(dtype=float)
+    ml_proba = np.full((len(merged_feats), 2), np.nan)
+    for t in range(len(merged_feats)):
+        if np.isnan(X_full[t]).any():
+            continue
+        proba = production_model.predict_proba_row(X_full[t])
+        if proba:
+            ml_proba[t, 0] = proba.get(1, 0.0)
+            ml_proba[t, 1] = proba.get(-1, 0.0)
+    p_up = pd.Series(np.nan_to_num(ml_proba[:, 0], nan=0.0), index=merged_feats.index)
+    p_down = pd.Series(np.nan_to_num(ml_proba[:, 1], nan=0.0), index=merged_feats.index)
+    evidence_sources["ml"] = ml_proba_to_evidence(p_up, p_down)
+    evidence_sources["analogue"] = analogue_to_evidence(
+        stat_feats["analogue_mean_outcome"], stat_feats["analogue_agreement"], stat_feats["analogue_count"])
+
+    fusion = fuse_multi_evidence(evidence_sources, volatility_evidence, regimes["regime_label"],
+                                  regimes["regime_confidence"], correlation_window=correlation_window)
+    uncertainty = compute_ensemble_uncertainty(evidence_sources, correlation_window=correlation_window)
+    fusion = fusion.join(uncertainty)
+
+    return PipelineArtifacts(merged_feats=merged_feats, regimes=regimes, stat_feats=stat_feats,
+                              anomaly=anomaly, obstacles=obstacles, fusion=fusion,
+                              evidence_sources=evidence_sources, labels=labels, feature_cols=feature_cols)
+
+
+def step(symbol: str, t: int, artifacts: PipelineArtifacts, state: SymbolState,
+         risk_manager: RiskManager, mode: str, cfg: EngineConfig, close_prices: np.ndarray,
+         model_versions: dict, execution_delay_bars: int = 0,
+         seed: int | None = None) -> tuple[TradeDecision, dict | None]:
+    """One bar's worth of the full pipeline, respecting active-trade
+    blocking. `t` indexes into `artifacts.merged_feats`/`close_prices`.
+    Returns (decision, settlement) -- settlement is None unless a
+    PREVIOUSLY open trade settled on this exact call, in which case it's
+    {"won": bool, "pnl": float} (the only place win/loss outcomes are
+    computed, so callers never need to re-derive them from balance deltas)."""
+    epoch = float(artifacts.merged_feats["epoch"].iloc[t]) if "epoch" in artifacts.merged_feats.columns else float(t)
+    settlement = None
+
+    # Settle a previous trade once its expiry bar has arrived.
+    if state.active_trade is not None and t >= state.active_trade.expiry_bar_index:
+        entry_t = state.active_trade.entry_bar_index
+        exit_t = state.active_trade.expiry_bar_index
+        if exit_t < len(close_prices):
+            actual_return = (close_prices[exit_t] - close_prices[entry_t]) / close_prices[entry_t]
+            won = (actual_return > 0) if state.active_trade.direction == CALL else (actual_return < 0)
+            payout_fraction = 0.80
+            pnl = state.active_trade.stake * payout_fraction if won else -state.active_trade.stake
+            state.risk_state = risk_manager.record_outcome(state.risk_state, symbol, won, pnl)
+            settlement = {"won": won, "pnl": pnl}
+        state.active_trade = None
+
+    # ACTIVE-TRADE BLOCK: refuse to even evaluate a new decision while a
+    # trade on this symbol is still open -- the fix for spec section 22.
+    if state.active_trade is not None:
+        return TradeDecision(symbol=symbol, epoch=epoch, mode=mode, direction=NO_TRADE,
+                              reason=f"Trade already active on {symbol} until bar {state.active_trade.expiry_bar_index} "
+                                     f"(entered bar {state.active_trade.entry_bar_index}, "
+                                     f"direction {state.active_trade.direction}); not evaluating a new entry.",
+                              reason_factors={"active_trade_block": True}, model_versions=model_versions), settlement
+
+    fusion_row = artifacts.fusion.iloc[t].to_dict()
+    regime_row = artifacts.regimes.iloc[t].to_dict()
+
+    # Immutable decision snapshot (spec section 26): every evidence source's
+    # state label plus the full regime probability vector at this bar, so
+    # "why did the engine (not) trade" is fully reconstructable from the
+    # logged decision alone, not just the final fused number.
+    snapshot = {
+        "evidence_states": {name: artifacts.evidence_sources[name]["state"].iloc[t]
+                             for name in artifacts.evidence_sources},
+        "regime_probabilities": {k: v for k, v in regime_row.items()
+                                  if k not in ("regime_label", "regime_confidence", "model_id")},
+    }
+    entry_quality_row = score_entry_quality(
+        artifacts.merged_feats.iloc[[t]],
+        pd.Series([1 if fusion_row["fusion_direction"] == CALL else (-1 if fusion_row["fusion_direction"] == PUT else 0)]),
+    ).iloc[0].to_dict()
+    anomaly_row = artifacts.anomaly.iloc[t].to_dict()
+    obstacle_row = artifacts.obstacles.iloc[t].to_dict()
+
+    expiry_selection = select_robust_expiry([], direction=fusion_row["fusion_direction"],
+                                             min_prob=cfg.monte_carlo.min_prob_to_trade,
+                                             tolerance=cfg.monte_carlo.plateau_tolerance)
+    if fusion_row["fusion_direction"] != NO_TRADE:
+        hist_returns = pd.Series(close_prices[:t]).pct_change().to_numpy()  # strictly causal
+        regime_labels_hist = artifacts.regimes["regime_label"].iloc[:t].to_numpy()
+        current_regime = str(artifacts.regimes["regime_label"].iloc[t])
+
+        atr_pct = artifacts.merged_feats.get("atr_pct_14", pd.Series(np.nan, index=artifacts.merged_feats.index)).iloc[t]
+        target_pct = invalidation_pct = None
+        if atr_pct == atr_pct:  # not NaN
+            obstacle_key = "obstacle_distance_call_atr" if fusion_row["fusion_direction"] == CALL else "obstacle_distance_put_atr"
+            obstacle_atr = obstacle_row.get(obstacle_key, np.nan)
+            if obstacle_atr == obstacle_atr and np.isfinite(obstacle_atr):
+                target_pct = float(min(obstacle_atr, 3.0) * atr_pct)   # structural obstacle as the target
+            invalidation_pct = float(1.5 * atr_pct)                     # fixed-ATR invalidation distance
+
+        outcomes = simulate_conditional_outcomes(
+            hist_returns, regime_labels_hist, current_regime, cfg.monte_carlo.candidate_horizons_bars,
+            direction=fusion_row["fusion_direction"], target_distance_pct=target_pct,
+            invalidation_distance_pct=invalidation_pct, n_sims=cfg.monte_carlo.n_sims,
+            block_size=cfg.monte_carlo.block_size, seed=seed,
+        )
+        expiry_selection = select_robust_expiry(outcomes, direction=fusion_row["fusion_direction"],
+                                                 min_prob=cfg.monte_carlo.min_prob_to_trade,
+                                                 tolerance=cfg.monte_carlo.plateau_tolerance)
+        if outcomes:
+            snapshot["monte_carlo"] = {
+                "conditioning": outcomes[0].conditioning,
+                "candidates": [{"horizon_bars": o.horizon_bars, "prob_itm_call": o.prob_itm_call,
+                                 "prob_itm_put": o.prob_itm_put, "prob_target_hit": o.prob_target_hit,
+                                 "prob_invalidation_hit": o.prob_invalidation_hit,
+                                 "time_to_target_median_bars": o.time_to_target_median_bars}
+                                for o in outcomes],
+            }
+
+    decision = decide_trade(
+        symbol=symbol, epoch=epoch, mode=mode, fusion_row=fusion_row, entry_quality_row=entry_quality_row,
+        anomaly_row=anomaly_row, obstacle_row=obstacle_row, expiry_selection=expiry_selection,
+        regime_row=regime_row, risk_manager=risk_manager, risk_state=state.risk_state,
+        model_versions=model_versions, min_consensus=cfg.decision.min_consensus,
+        max_anomaly_score=cfg.decision.max_anomaly_score, min_entry_quality=cfg.decision.min_entry_quality,
+        max_obstacle_risk=cfg.decision.max_obstacle_risk, max_uncertainty=cfg.decision.max_uncertainty_normalized,
+        extra_snapshot=snapshot,
+    )
+
+    if decision.direction != NO_TRADE:
+        h = decision.selected_expiry_bars or 5
+        entry_t = t + execution_delay_bars   # spec section 23: signal time != execution time
+        exit_t = entry_t + h
+        state.risk_state = risk_manager.register_open_trade(state.risk_state, symbol)
+        state.active_trade = ActiveTrade(symbol=symbol, direction=decision.direction,
+                                          entry_bar_index=entry_t, expiry_bar_index=exit_t,
+                                          entry_epoch=epoch, stake=decision.stake)
+
+    return decision, settlement

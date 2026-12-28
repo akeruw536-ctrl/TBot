@@ -1,0 +1,117 @@
+# Deriv Directional Intelligence Engine -- configuration
+#
+# Nothing load-bearing should be hardcoded in source; everything tunable
+# lives here. See app/config.py for the loader and defaults.
+
+mode: research   # research | paper | demo | live -- must be set explicitly;
+                 # the loader refuses to default to "live".
+
+symbols:
+  - R_10
+  - R_25
+  - R_50
+  - R_75
+  - R_100
+
+# Deriv's public ticks_history endpoint needs no app_id/token for market
+# data (see data/historical.py, which connects directly to
+# wss://api.derivws.com/trading/v1/options/ws/public). The settings below
+# are only used for AUTHENTICATED actions (balance, proposals, buying
+# contracts -- see execution/deriv_api.py). Never commit a real token; use
+# the DERIV_API_TOKEN environment variable.
+api:
+  ws_url: "wss://ws.derivws.com/websockets/v3"   # legacy fallback only, used when auth_mode=legacy
+  app_id: 1089          # Deriv's public demo app_id, fine for market-data-only use
+  api_token_env: "DERIV_API_TOKEN"
+  request_timeout_seconds: 15
+  max_retries: 3
+  auth_mode: "otp"            # "otp" = current Deriv "Options" API (REST OTP exchange); "legacy" = old connect+authorize
+  api_base_url: "https://api.derivws.com"
+  max_requests_per_second: 80 # Deriv's documented limit is 100/sec per connection; stay under it
+
+# Short-duration research scope per the agreed plan: ticks up to ~30 minutes,
+# NOT the full 1h-5h range in the original spec. Revisit once the short end
+# is validated.
+timeframes:
+  - "tick"
+  - "1m"
+  - "2m"
+  - "5m"
+  - "15m"
+  - "30m"
+
+candidate_expiries_seconds:
+  - 60       # 1m
+  - 120      # 2m
+  - 180      # 3m
+  - 300      # 5m
+  - 600      # 10m
+  - 900      # 15m
+  - 1200     # 20m
+  - 1800     # 30m
+
+data:
+  history_ticks_per_symbol: 300000   # pulled incrementally, see data/historical.py
+  db_path: "./deriv_engine.sqlite3"
+
+features:
+  structure_windows: [20, 50, 100]
+  trend_windows: [10, 20, 50, 100]
+  momentum_windows: [5, 10, 20, 50]
+  volatility_windows: [10, 20, 50, 100]
+  autocorr_lags: [1, 2, 3, 5]
+
+regime:
+  n_states: 11  # see regime/detector.py REGIMES -- TREND_UP/DOWN, RANGE, BREAKOUT,
+                # BREAKOUT_FAILURE, HIGH/LOW_VOLATILITY, COMPRESSION, EXPANSION,
+                # REVERSAL, TRANSITION (UNKNOWN is a 12th, non-tradeable fallback state)
+
+# Signal Fusion Engine (fusion/fusion.py): reliability weights for each
+# evidence source. analogue_weight is deliberately << ml_weight because the
+# statistical-analogue engine and the ML model share most of their
+# underlying features -- treating them as equally-weighted independent
+# votes would double-count correlated evidence (spec section 16).
+fusion:
+  ml_weight: 1.0
+  analogue_weight: 0.4
+  min_analogue_count: 5
+
+# Trade Decision Engine (decision/trade_decision.py): every gate must pass
+# for a trade to be proposed; any one failing gate forces NO_TRADE.
+decision:
+  min_consensus: 0.35
+  max_anomaly_score: 0.97
+  min_entry_quality: 0.45
+  max_obstacle_risk: 0.75
+
+# Monte Carlo Expiry Engine (monte_carlo/): used only to pick an expiry
+# AFTER a direction has already been decided -- never for the direction
+# itself. candidate_horizons_bars are in BARS of whatever timeframe the
+# decision is running on, not seconds.
+monte_carlo:
+  n_sims: 5000
+  block_size: 10
+  candidate_horizons_bars: [1, 2, 3, 5, 10, 15, 20, 30]
+  min_prob_to_trade: 0.52
+  plateau_tolerance: 0.03
+
+model:
+  algorithm: "hist_gradient_boosting"   # swap-in point for lightgbm/xgboost later
+  horizons_seconds: [60, 120, 180, 300, 600, 900, 1200, 1800]
+  cv_splits: 5
+  min_samples_per_fold: 300
+
+validation:
+  alpha: 0.05
+  min_samples: 300
+
+risk:
+  allow_martingale: false
+  max_concurrent_trades_per_symbol: 1
+  max_daily_loss_fraction: 0.05
+  max_consecutive_losses: 4
+  cooldown_after_loss_seconds: 0   # tune once paper-trading phase begins
+
+logging:
+  level: "INFO"
+  path: "./logs/engine.jsonl"
