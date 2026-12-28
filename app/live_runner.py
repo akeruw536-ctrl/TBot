@@ -62,6 +62,15 @@ DB_PATH = os.environ.get("DB_PATH", "data/live_state.sqlite3")
 STAKE = float(os.environ.get("FIXED_STAKE", "1.0"))
 STARTING_BALANCE = float(os.environ.get("ASSUMED_STARTING_BALANCE", "1000.0"))
 
+# Martingale staking, enabled only if BOTH are set to meaningful values
+# (factor > 1.0 and level > 0) -- see risk/risk_manager.py's module
+# docstring for what this reverses and why. MARTINGALE_LEVEL is the cycle
+# length: stake resets to FIXED_STAKE after this many consecutive losses
+# without a win, rather than scaling indefinitely.
+MARTINGALE_FACTOR = float(os.environ.get("MARTINGALE_FACTOR", "1.0"))
+MARTINGALE_LEVEL = int(os.environ.get("MARTINGALE_LEVEL", "0"))
+ALLOW_MARTINGALE = MARTINGALE_FACTOR > 1.0 and MARTINGALE_LEVEL > 0
+
 
 def _candles_to_df(candle_dicts: list[dict]) -> pd.DataFrame:
     """Matches data/historical.py:build_candles()'s exact column shape
@@ -223,7 +232,14 @@ async def run_live(symbols: list[str] | None = None, timeframes: list[str] | Non
                                 max_daily_loss_fraction=cfg.risk.max_daily_loss_fraction,
                                 max_consecutive_losses=cfg.risk.max_consecutive_losses,
                                 cooldown_seconds=cfg.risk.cooldown_after_loss_seconds,
-                                max_concurrent_trades_per_symbol=cfg.risk.max_concurrent_trades_per_symbol)
+                                max_concurrent_trades_per_symbol=cfg.risk.max_concurrent_trades_per_symbol,
+                                allow_martingale=ALLOW_MARTINGALE,
+                                martingale_factor=MARTINGALE_FACTOR,
+                                martingale_level=MARTINGALE_LEVEL)
+    if ALLOW_MARTINGALE:
+        logger.warning("Martingale staking ENABLED: factor=%.2f, cycle length=%d losses. "
+                        "Stake after k consecutive losses = %.2f * %.2f^k, reset to %.2f every %d losses.",
+                        MARTINGALE_FACTOR, MARTINGALE_LEVEL, STAKE, MARTINGALE_FACTOR, STAKE, MARTINGALE_LEVEL)
 
     # ONE shared RiskState across every symbol -- daily-loss and
     # consecutive-loss limits are account-level facts, not per-symbol ones;
