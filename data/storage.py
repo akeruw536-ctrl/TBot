@@ -223,18 +223,84 @@ def _postgres_schema_name() -> str:
     return os.environ.get("DB_SCHEMA", "public")
 
 
+import re as _re
+
+# Tables/indexes this project's code doesn't actually read or write yet
+# (no save_*/load_* function in this module or models/registry.py touches
+# them -- they exist in data/schemas.py per the original spec's data model,
+# ahead of any code using them). Real incident, 2026-12-28: the account
+# owner's DB_SCHEMA was previously used by a DIFFERENT bot (QE) that
+# already created its own "trades" table under the same name, without a
+# "mode" column -- `CREATE TABLE IF NOT EXISTS trades` is then a no-op
+# against that pre-existing, differently-shaped table, and the following
+# `CREATE INDEX ... ON trades(symbol, mode)` fails with UndefinedColumn,
+# crash-looping the whole worker on every single startup even though this
+# engine never actually reads or writes that table. Schema setup below
+# treats exactly these non-critical statements as best-effort: log and move
+# on if one fails, rather than taking down a process that doesn't need them
+# to run. Every OTHER table (raw_ticks, candles, features, model_versions,
+# signals, runtime_state) this engine actually depends on still fails loudly
+# if its statement doesn't succeed -- a silent partial schema there would be
+# a real, hard-to-diagnose correctness bug later.
+_NON_CRITICAL_SCHEMA_OBJECTS = {
+    "regime_states", "model_predictions", "trades", "monte_carlo_results",
+    "idx_predictions_sym_model", "idx_trades_symbol_mode",
+}
+
+
+def _schema_object_name(stmt: str) -> str | None:
+    m = _re.search(r"CREATE (?:TABLE|INDEX) IF NOT EXISTS\s+(\w+)", stmt)
+    return m.group(1) if m else None
+
+
 def _connect_postgres(database_url: str):
     import psycopg
 
     schema = _postgres_schema_name()
-    raw_conn = psycopg.connect(database_url)
+    # prepare_threshold=None disables psycopg3's automatic server-side
+    # prepared statements (named _pg3_0, _pg3_1, ... after a query repeats a
+    # few times). Supabase's pooled connection string (the common default
+    # for a serverless/ephemeral host like Railway) goes through PgBouncer
+    # in transaction-pooling mode, which hands out the SAME physical
+    # backend connection to different client sessions over time -- if one
+    # session's "_pg3_0" is still registered on that backend connection
+    # when a different session (a fresh container, after a restart or
+    # redeploy) tries to prepare its OWN "_pg3_0", Postgres raises
+    # DuplicatePreparedStatement, since from its point of view it's the
+    # same session reusing a name. This crashed every cold start that
+    # happened to land on a backend connection already carrying another
+    # session's prepared statements (reproduced in production 2026-12-28:
+    # crashed on the first startup attempt, succeeded on Railway's
+    # automatic retry a few seconds later purely because that retry
+    # happened to get a different/clean pooled connection). Disabling
+    # server-side prepare is psycopg3's own documented fix for running
+    # behind a transaction-mode pooler -- see
+    # https://www.psycopg.org/psycopg3/docs/advanced/prepare.html -- and
+    # costs only the (here, negligible) overhead of re-planning each query.
+    raw_conn = psycopg.connect(database_url, prepare_threshold=None)
     raw_conn.autocommit = True
     with raw_conn.cursor() as cur:
         cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
     raw_conn.execute(f'SET search_path TO "{schema}"')
     raw_conn.autocommit = False
     for stmt in SCHEMA_STATEMENTS_POSTGRES:
-        raw_conn.execute(stmt)
+        name = _schema_object_name(stmt)
+        critical = name not in _NON_CRITICAL_SCHEMA_OBJECTS
+        with raw_conn.cursor() as cur:
+            cur.execute("SAVEPOINT schema_stmt")
+            try:
+                cur.execute(stmt)
+                cur.execute("RELEASE SAVEPOINT schema_stmt")
+            except Exception as exc:
+                cur.execute("ROLLBACK TO SAVEPOINT schema_stmt")
+                if critical:
+                    raise
+                import logging
+                logging.getLogger("live_runner").warning(
+                    "Postgres schema setup: skipping '%s' (not used by this engine's "
+                    "storage functions) -- likely owned by another project sharing this "
+                    "DB_SCHEMA ('%s'). Original error: %s", name or stmt[:60], schema, exc,
+                )
     raw_conn.commit()
     return _PgConnectionProxy(raw_conn)
 
