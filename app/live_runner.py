@@ -101,12 +101,19 @@ def _candles_to_df(candle_dicts: list[dict]) -> pd.DataFrame:
 
 async def _fetch_all_timeframes(client: DerivClient, symbol: str, timeframes: list[str],
                                  count: int) -> dict[str, pd.DataFrame]:
-    out = {}
-    for tf in timeframes:
+    """Fetches every timeframe CONCURRENTLY (asyncio.gather) instead of one
+    at a time. Each request gets its own req_id and is multiplexed over the
+    same websocket connection (see DerivClient._pending), so there is no
+    reason to pay 3 sequential round trips per symbol when 1 concurrent
+    round trip does the same job -- this alone cuts network-bound wall time
+    per symbol roughly 3x on a 3-timeframe config."""
+    async def _one(tf: str) -> tuple[str, pd.DataFrame]:
         secs = TIMEFRAME_SECONDS[tf]
         candles = await client.get_candle_history(symbol, secs, count)
-        out[tf] = _candles_to_df(candles)
-    return out
+        return tf, _candles_to_df(candles)
+
+    results = await asyncio.gather(*(_one(tf) for tf in timeframes))
+    return dict(results)
 
 
 def _train_model(base_candles: pd.DataFrame, primary_horizon_name: str, primary_horizon_bars: int):
@@ -165,12 +172,14 @@ async def _evaluate_symbol(rt: _SymbolRuntime, client: DerivClient | None, cfg, 
     symbol yet, or data/model isn't ready -- the caller treats that as
     "nothing to arbitrate for this symbol this round," not an error."""
     symbol = rt.symbol
+    t0 = time.monotonic()
     if client is not None:
         candles_by_tf = await _fetch_all_timeframes(client, symbol, timeframes, ROLLING_WINDOW_BARS)
     else:
         from data.historical import simulate_ticks, build_candles
         ticks = simulate_ticks(symbol, ROLLING_WINDOW_BARS * 30, seed=int(time.time()))
         candles_by_tf = {tf: build_candles(ticks, tf) for tf in timeframes}
+    t_fetch = time.monotonic()
 
     base_candles = candles_by_tf[base_timeframe]
     if base_candles.empty:
@@ -183,29 +192,56 @@ async def _evaluate_symbol(rt: _SymbolRuntime, client: DerivClient | None, cfg, 
     rt.last_seen_epoch = latest_epoch
     rt.state.candles_by_tf = candles_by_tf
 
+    # _train_model (feature engineering + sklearn fit) and build_pipeline_
+    # artifacts/step (evidence engines, MTF merge, Monte Carlo) are CPU-bound
+    # and, left on the event loop thread, block it for however long they
+    # take -- during which NOTHING else can run, including DerivClient's own
+    # keepalive ping and the websocket library's internal ping/pong
+    # handling. A live production incident (2026-12-28) showed exactly this:
+    # the Deriv socket dropped with a clean ConnectionClosedError roughly
+    # once per symbol-cycle, every single round, because the previous
+    # symbol's CPU-bound work had starved the loop past the point Deriv (or
+    # our own ping_timeout=60s) considered the connection dead. Running
+    # these in a worker thread via asyncio.to_thread keeps the event loop
+    # free to service the websocket while they run -- numpy/sklearn release
+    # the GIL during their heavy C-level work, so this isn't just moving the
+    # blocking elsewhere. Sequential per-symbol processing is unchanged (one
+    # to_thread call completes before the next symbol starts), so there is
+    # no new concurrent-mutation risk against rt.state/shared_risk_state.
     if rt.production_model is None or rt.cycle % RETRAIN_EVERY_N_CYCLES == 0:
-        new_model = _train_model(base_candles, primary_horizon_name, primary_horizon_bars)
+        new_model = await asyncio.to_thread(_train_model, base_candles, primary_horizon_name, primary_horizon_bars)
         if new_model is not None:
             rt.production_model = new_model
             register_model(db_conn, rt.production_model, symbol=symbol,
                             training_start_epoch=float(base_candles["epoch"].iloc[0]),
                             training_end_epoch=float(base_candles["epoch"].iloc[-1]))
             logger.info("%s: (re)trained production model %s", symbol, rt.production_model.version_tag)
+    t_train = time.monotonic()
     if rt.production_model is None:
         logger.warning("%s: no production model available yet.", symbol)
         return None, None, None
 
-    artifacts = build_pipeline_artifacts(candles_by_tf, base_timeframe, primary_horizon_name,
-                                          primary_horizon_bars, rt.production_model)
+    artifacts = await asyncio.to_thread(build_pipeline_artifacts, candles_by_tf, base_timeframe,
+                                         primary_horizon_name, primary_horizon_bars, rt.production_model)
     t = len(artifacts.merged_feats) - 1
     close_prices = base_candles["close"].to_numpy()
 
-    decision, settlement = step(
-        symbol, t, artifacts, rt.state, risk_manager, cfg.mode, cfg, close_prices,
+    decision, settlement = await asyncio.to_thread(
+        step, symbol, t, artifacts, rt.state, risk_manager, cfg.mode, cfg, close_prices,
         model_versions={"ml": rt.production_model.version_tag}, seed=int(latest_epoch),
         execution_delay_bars=execution_delay_bars,
     )
     rt.cycle += 1
+    t_done = time.monotonic()
+
+    # Timing visibility: this is what turns "it stalled" into a diagnosis
+    # instead of a guess. Logged whenever a symbol's cycle takes longer than
+    # the poll interval, which is itself the signal that something is slower
+    # than it should be.
+    fetch_s, train_s, pipeline_s, total_s = (t_fetch - t0), (t_train - t_fetch), (t_done - t_train), (t_done - t0)
+    if total_s > 5.0:
+        logger.info("%s: cycle took %.1fs (fetch=%.1fs, train=%.1fs, pipeline=%.1fs)",
+                     symbol, total_s, fetch_s, train_s, pipeline_s)
     return decision, settlement, latest_epoch
 
 
