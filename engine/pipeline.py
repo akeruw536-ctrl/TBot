@@ -164,6 +164,38 @@ def build_pipeline_artifacts(candles_by_tf: dict[str, pd.DataFrame], base_timefr
                               evidence_sources=evidence_sources, labels=labels, feature_cols=feature_cols)
 
 
+def _bar_seconds(epoch_series: pd.Series) -> float:
+    """Median spacing between consecutive bars' epochs. Used to convert a
+    duration in bars into a duration in wall-clock seconds, so trade expiry
+    can be tracked by epoch (stable across independently-refetched rolling
+    windows in live mode) instead of by array position (only stable within
+    a single persistent array, as in the one-shot backtester)."""
+    diffs = epoch_series.diff().dropna()
+    if diffs.empty:
+        return 60.0   # fallback: assume 1m bars if we can't infer spacing
+    med = float(diffs.median())
+    return med if med > 0 else 60.0
+
+
+def _locate_epoch(epochs: np.ndarray, target_epoch: float, bar_seconds: float) -> int | None:
+    """Index of the first row at/after target_epoch, or None if target_epoch
+    doesn't fall within [epochs[0], epochs[-1] + ~1 bar] -- i.e. the row has
+    scrolled out of the current (possibly freshly-refetched) window, or
+    hasn't arrived yet."""
+    if len(epochs) == 0:
+        return None
+    idx = int(np.searchsorted(epochs, target_epoch, side="left"))
+    if idx >= len(epochs):
+        return None
+    if abs(epochs[idx] - target_epoch) > bar_seconds * 1.5 and idx > 0 and epochs[idx] > target_epoch:
+        # No bar close enough to target_epoch; the closest one *before* it
+        # (if any) would understate the index -- treat as not-found rather
+        # than silently using a mismatched row.
+        if idx == 0 or abs(epochs[idx - 1] - target_epoch) > bar_seconds * 1.5:
+            return None
+    return idx
+
+
 def step(symbol: str, t: int, artifacts: PipelineArtifacts, state: SymbolState,
          risk_manager: RiskManager, mode: str, cfg: EngineConfig, close_prices: np.ndarray,
          model_versions: dict, execution_delay_bars: int = 0,
@@ -177,8 +209,43 @@ def step(symbol: str, t: int, artifacts: PipelineArtifacts, state: SymbolState,
     epoch = float(artifacts.merged_feats["epoch"].iloc[t]) if "epoch" in artifacts.merged_feats.columns else float(t)
     settlement = None
 
-    # Settle a previous trade once its expiry bar has arrived.
-    if state.active_trade is not None and t >= state.active_trade.expiry_bar_index:
+    # Settle a previous trade once its expiry epoch has arrived. Epoch-based
+    # (not `t >= expiry_bar_index`) because in live mode `artifacts` is
+    # rebuilt every cycle from a freshly-refetched, fixed-size ROLLING
+    # window of the most recent candles -- its length (and therefore "the
+    # last index") stays roughly constant forever once the window first
+    # fills, so an ever-growing index could sit below `expiry_bar_index`
+    # indefinitely even as real time and real candles keep arriving. Epoch
+    # is stable across independently-refetched windows.
+    if state.active_trade is not None and "epoch" in artifacts.merged_feats.columns \
+            and epoch >= state.active_trade.expiry_epoch:
+        epochs = artifacts.merged_feats["epoch"].to_numpy()
+        bar_secs = _bar_seconds(artifacts.merged_feats["epoch"])
+        entry_idx = _locate_epoch(epochs, state.active_trade.entry_epoch, bar_secs)
+        exit_idx = _locate_epoch(epochs, state.active_trade.expiry_epoch, bar_secs)
+        if entry_idx is not None and exit_idx is not None and exit_idx < len(close_prices) and entry_idx < len(close_prices):
+            actual_return = (close_prices[exit_idx] - close_prices[entry_idx]) / close_prices[entry_idx]
+            won = (actual_return > 0) if state.active_trade.direction == CALL else (actual_return < 0)
+            payout_fraction = 0.80
+            pnl = state.active_trade.stake * payout_fraction if won else -state.active_trade.stake
+            state.risk_state = risk_manager.record_outcome(state.risk_state, symbol, won, pnl)
+            settlement = {"won": won, "pnl": pnl}
+        else:
+            # Entry row has scrolled out of the current window (or some
+            # other data gap) -- we genuinely don't know the outcome. Clear
+            # the trade anyway: leaving it active would permanently block
+            # this symbol (the original bug), and fabricating a result
+            # would violate the no-fabricated-edge discipline of this
+            # project. settlement stays None; the gap is still logged by
+            # the caller as "no settlement reported" rather than silently
+            # swallowed.
+            pass
+        state.active_trade = None
+    elif state.active_trade is not None and "epoch" not in artifacts.merged_feats.columns \
+            and t >= state.active_trade.expiry_bar_index:
+        # No epoch column available at all (shouldn't happen outside
+        # synthetic/unit-test artifacts) -- fall back to the old
+        # index-based check rather than never settling.
         entry_t = state.active_trade.entry_bar_index
         exit_t = state.active_trade.expiry_bar_index
         if exit_t < len(close_prices):
@@ -269,9 +336,16 @@ def step(symbol: str, t: int, artifacts: PipelineArtifacts, state: SymbolState,
         h = decision.selected_expiry_bars or 5
         entry_t = t + execution_delay_bars   # spec section 23: signal time != execution time
         exit_t = entry_t + h
+        bar_secs = _bar_seconds(artifacts.merged_feats["epoch"]) if "epoch" in artifacts.merged_feats.columns else 60.0
+        if "epoch" in artifacts.merged_feats.columns and entry_t < len(artifacts.merged_feats):
+            entry_epoch_actual = float(artifacts.merged_feats["epoch"].iloc[entry_t])
+        else:
+            entry_epoch_actual = epoch + execution_delay_bars * bar_secs
+        expiry_epoch = entry_epoch_actual + h * bar_secs
         state.risk_state = risk_manager.register_open_trade(state.risk_state, symbol)
         state.active_trade = ActiveTrade(symbol=symbol, direction=decision.direction,
                                           entry_bar_index=entry_t, expiry_bar_index=exit_t,
-                                          entry_epoch=epoch, stake=decision.stake)
+                                          entry_epoch=entry_epoch_actual, expiry_epoch=expiry_epoch,
+                                          stake=decision.stake)
 
     return decision, settlement
