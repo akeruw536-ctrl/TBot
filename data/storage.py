@@ -4,17 +4,31 @@ Thin SQLite storage layer over the schema in data/schemas.py.
 Deliberately NOT an ORM -- plain parameterized SQL and pandas round-trips,
 so migrating to PostgreSQL/TimescaleDB/DuckDB later is a connection-layer
 swap, not a rewrite of every call site.
+
+Postgres support (connect_configured(), below the SQLite functions) is
+exactly that connection-layer swap: when DATABASE_URL is set (Railway +
+Supabase/Postgres), every reader/writer function in this module and in
+models/registry.py keeps working completely unmodified, because
+_PgConnectionProxy/_PgCursorProxy present the same `?`-placeholder,
+sqlite3.Connection-shaped interface that those functions were written
+against -- translating `?` -> `%s` and the handful of SQLite
+`INSERT OR IGNORE`/`INSERT OR REPLACE` statements this project actually
+uses into Postgres `ON CONFLICT` equivalents under the hood. If DATABASE_URL
+is not set, connect_configured() falls back to the plain SQLite path below,
+unchanged.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import time
 from contextlib import contextmanager
 
 import pandas as pd
 
-from data.schemas import SCHEMA_STATEMENTS
+from data.schemas import SCHEMA_STATEMENTS, SCHEMA_STATEMENTS_POSTGRES
 
 
 def connect(db_path: str) -> sqlite3.Connection:
@@ -45,6 +59,199 @@ def session(db_path: str):
         raise
     finally:
         conn.close()
+
+
+# --------------------------------------------------------------------------
+# Postgres support (Railway/Supabase DATABASE_URL + DB_SCHEMA)
+# --------------------------------------------------------------------------
+
+# Exact translations for the only SQLite upsert statements this project
+# issues (data/storage.py:save_ticks/save_candles/save_features/
+# save_model_version, matched by their primary keys in data/schemas.py).
+# Kept as an explicit lookup table rather than a general SQL parser: a
+# future call site using a NEW "INSERT OR IGNORE/REPLACE" string that isn't
+# listed here will simply fail loudly against Postgres (clear syntax
+# error) rather than silently doing the wrong thing.
+_UPSERT_TRANSLATIONS = {
+    "INSERT OR IGNORE INTO raw_ticks (symbol, epoch, price) VALUES (?, ?, ?)":
+        "INSERT INTO raw_ticks (symbol, epoch, price) VALUES (%s, %s, %s) "
+        "ON CONFLICT (symbol, epoch) DO NOTHING",
+    "INSERT OR REPLACE INTO candles (symbol, timeframe, epoch, open, high, low, close) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?)":
+        "INSERT INTO candles (symbol, timeframe, epoch, open, high, low, close) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s) "
+        "ON CONFLICT (symbol, timeframe, epoch) DO UPDATE SET "
+        "open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low, close = EXCLUDED.close",
+    "INSERT OR REPLACE INTO features (symbol, timeframe, epoch, feature_version, feature_json) "
+    "VALUES (?, ?, ?, ?, ?)":
+        "INSERT INTO features (symbol, timeframe, epoch, feature_version, feature_json) "
+        "VALUES (%s, %s, %s, %s, %s) "
+        "ON CONFLICT (symbol, timeframe, epoch, feature_version) DO UPDATE SET "
+        "feature_json = EXCLUDED.feature_json",
+    "INSERT OR REPLACE INTO runtime_state (key, value_json, updated_epoch) VALUES (?, ?, ?)":
+        "INSERT INTO runtime_state (key, value_json, updated_epoch) VALUES (%s, %s, %s) "
+        "ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_epoch = EXCLUDED.updated_epoch",
+}
+# save_model_version builds its INSERT OR REPLACE with an f-string (column
+# list comes from a tuple), so it can't be matched by a fixed literal --
+# handled separately via _is_model_versions_upsert() below.
+
+
+def _is_model_versions_upsert(sql: str) -> bool:
+    return sql.startswith("INSERT OR REPLACE INTO model_versions (")
+
+
+def _translate_model_versions_upsert(sql: str) -> str:
+    # sql looks like: INSERT OR REPLACE INTO model_versions (col1, col2, ...) VALUES (?, ?, ...)
+    inner = sql[len("INSERT OR REPLACE INTO model_versions ("):]
+    cols_part, values_part = inner.split(") VALUES (", 1)
+    cols = [c.strip() for c in cols_part.split(",")]
+    n = len(cols)
+    placeholders = ", ".join(["%s"] * n)
+    update_cols = [c for c in cols if c != "model_id"]
+    update_clause = ", ".join(f"{c} = EXCLUDED.{c}" for c in update_cols)
+    return (f"INSERT INTO model_versions ({', '.join(cols)}) VALUES ({placeholders}) "
+            f"ON CONFLICT (model_id) DO UPDATE SET {update_clause}")
+
+
+class _PgCursorProxy:
+    """Wraps a psycopg cursor so every existing caller written for
+    sqlite3's '?' placeholder style (and the project's few SQLite upsert
+    statements) keeps working completely unmodified against Postgres."""
+
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def _translate(self, sql: str) -> str:
+        stripped = sql.strip()
+        if stripped in _UPSERT_TRANSLATIONS:
+            return _UPSERT_TRANSLATIONS[stripped]
+        if _is_model_versions_upsert(stripped):
+            return _translate_model_versions_upsert(stripped)
+        return sql.replace("?", "%s")
+
+    def execute(self, sql, params=None):
+        self._cursor.execute(self._translate(sql), params if params is not None else ())
+        return self
+
+    def executemany(self, sql, seq_of_params):
+        self._cursor.executemany(self._translate(sql), list(seq_of_params))
+        return self
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+    @property
+    def lastrowid(self):
+        # psycopg has no .lastrowid (not every table has a RETURNING-able
+        # serial id fetched this way); only save_signal() relies on this,
+        # and it's rewritten with RETURNING id below in _PgConnectionProxy.
+        return getattr(self._cursor, "lastrowid", None)
+
+    @property
+    def description(self):
+        return self._cursor.description
+
+    def __iter__(self):
+        return iter(self._cursor)
+
+    def close(self):
+        self._cursor.close()
+
+
+class _PgConnectionProxy:
+    """Duck-types sqlite3.Connection's subset this project actually uses
+    (execute/executemany/commit/rollback/close/cursor), so
+    connect_configured() can hand back something every existing function in
+    this module, models/registry.py, and pandas.read_sql_query all accept
+    without modification."""
+
+    def __init__(self, pg_conn):
+        self._conn = pg_conn
+        self._conn.autocommit = False
+
+    def cursor(self):
+        return _PgCursorProxy(self._conn.cursor())
+
+    def execute(self, sql, params=None):
+        stripped = sql.strip()
+        if stripped.startswith("INSERT INTO signals (") and "RETURNING" not in stripped:
+            # save_signal() needs cur.lastrowid, which psycopg doesn't
+            # provide -- append RETURNING id and read it back explicitly.
+            cur = self._conn.cursor()
+            cur.execute(sql.replace("?", "%s") + " RETURNING id", params if params is not None else ())
+            row = cur.fetchone()
+            return _LastRowIdCursor(cur, row[0] if row else None)
+        cur = self.cursor()
+        cur.execute(sql, params)
+        return cur
+
+    def executemany(self, sql, seq_of_params):
+        cur = self.cursor()
+        cur.executemany(sql, seq_of_params)
+        return cur
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
+
+class _LastRowIdCursor:
+    def __init__(self, cur, returned_id):
+        self._cur = cur
+        self.lastrowid = returned_id
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+    def close(self):
+        self._cur.close()
+
+
+def _postgres_schema_name() -> str:
+    return os.environ.get("DB_SCHEMA", "public")
+
+
+def _connect_postgres(database_url: str):
+    import psycopg
+
+    schema = _postgres_schema_name()
+    raw_conn = psycopg.connect(database_url)
+    raw_conn.autocommit = True
+    with raw_conn.cursor() as cur:
+        cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+    raw_conn.execute(f'SET search_path TO "{schema}"')
+    raw_conn.autocommit = False
+    for stmt in SCHEMA_STATEMENTS_POSTGRES:
+        raw_conn.execute(stmt)
+    raw_conn.commit()
+    return _PgConnectionProxy(raw_conn)
+
+
+def connect_configured(sqlite_path: str):
+    """The entrypoint app/live_runner.py uses instead of connect()+init_db():
+    if DATABASE_URL is set (Railway/Supabase Postgres), connects there
+    (schema qualified by DB_SCHEMA, default 'public') and returns a
+    Postgres-backed connection that behaves like sqlite3.Connection for
+    every existing caller. Otherwise falls back to the plain SQLite path,
+    unchanged -- exactly today's behavior when DATABASE_URL isn't set.
+    """
+    database_url = os.environ.get("DATABASE_URL")
+    if database_url:
+        return _connect_postgres(database_url)
+    init_db(sqlite_path)
+    return connect(sqlite_path)
 
 
 # --------------------------------------------------------------------------
@@ -107,6 +314,28 @@ def save_signal(conn: sqlite3.Connection, **fields) -> int:
         f"INSERT INTO signals ({', '.join(cols)}) VALUES ({placeholders})", values
     )
     return cur.lastrowid
+
+
+def save_runtime_state(conn, key: str, value: dict | None) -> None:
+    """Upserts one key of the live worker's persisted runtime state (shared
+    RiskState under key 'risk_state', each symbol's ActiveTrade-or-None
+    under f'active_trade:{symbol}') -- what lets app/live_runner.py resume
+    instead of starting blank after a Railway restart/redeploy. value=None
+    is stored as SQL NULL (meaning "no active trade"), not omitted, so a
+    reload can distinguish "never written" from "explicitly cleared"."""
+    conn.execute(
+        "INSERT OR REPLACE INTO runtime_state (key, value_json, updated_epoch) VALUES (?, ?, ?)",
+        (key, json.dumps(value) if value is not None else None, time.time()),
+    )
+
+
+def load_runtime_state(conn, key: str) -> dict | None:
+    row = conn.execute(
+        "SELECT value_json FROM runtime_state WHERE key = ?", (key,)
+    ).fetchone()
+    if row is None or row[0] is None:
+        return None
+    return json.loads(row[0])
 
 
 # --------------------------------------------------------------------------

@@ -8,6 +8,14 @@ swapping INTEGER PRIMARY KEY AUTOINCREMENT for a SERIAL/IDENTITY column.
 Timestamps are stored as REAL unix epoch seconds everywhere (not TEXT dates)
 so every table sorts and ranges cheaply and consistently; "time" display
 columns are reconstructable with to_datetime(epoch, unit="s") in pandas.
+
+Postgres support (added so Railway deployments can use the Supabase/Postgres
+DATABASE_URL instead of SQLite on Railway's ephemeral container filesystem,
+which loses every row -- model registry, decision history, in-flight trade/
+risk state -- on every redeploy or restart): SCHEMA_STATEMENTS_POSTGRES below
+is the same tables with `INTEGER PRIMARY KEY AUTOINCREMENT` swapped for
+`SERIAL PRIMARY KEY`, which was the only SQLite-specific construct in here.
+See data/storage.py:connect_configured() for which one gets used.
 """
 
 from __future__ import annotations
@@ -175,7 +183,35 @@ SCHEMA_STATEMENTS = [
     )
     """,
 
+    # Generic key/value runtime-state table (added for Railway/Postgres
+    # persistence): survives restarts/redeploys so the live worker can
+    # "pick up from where it left off" -- the shared RiskState (daily P&L,
+    # consecutive-loss counter, Martingale streak) and each symbol's
+    # in-flight ActiveTrade (if any) are written here after every cycle and
+    # reloaded at startup, instead of silently resetting to a blank slate
+    # every time the container restarts. value_json is a plain JSON blob;
+    # no fixed columns, since what's stored here is two different shapes
+    # (one RiskState, many per-symbol ActiveTrade-or-null).
+    """
+    CREATE TABLE IF NOT EXISTS runtime_state (
+        key             TEXT    PRIMARY KEY,
+        value_json      TEXT,
+        updated_epoch   REAL    NOT NULL
+    )
+    """,
+
     """CREATE INDEX IF NOT EXISTS idx_candles_sym_tf_epoch ON candles(symbol, timeframe, epoch)""",
     """CREATE INDEX IF NOT EXISTS idx_predictions_sym_model ON model_predictions(symbol, model_id)""",
     """CREATE INDEX IF NOT EXISTS idx_trades_symbol_mode ON trades(symbol, mode)""",
+]
+
+# Postgres variant of the same schema. The ONLY SQLite-specific construct
+# anywhere above is `INTEGER PRIMARY KEY AUTOINCREMENT` (model_predictions,
+# signals, trades, monte_carlo_results); every other type (TEXT, REAL,
+# INTEGER) and `CREATE INDEX IF NOT EXISTS` are valid, identical Postgres
+# syntax, so this is generated mechanically rather than hand-duplicated --
+# keeps the two schemas from silently drifting apart.
+SCHEMA_STATEMENTS_POSTGRES = [
+    stmt.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+    for stmt in SCHEMA_STATEMENTS
 ]
