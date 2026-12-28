@@ -20,7 +20,13 @@ VALID_MODES = ("research", "paper", "demo", "live")
 @dataclass
 class ApiConfig:
     ws_url: str                 # legacy fallback endpoint only; see execution/deriv_api.py
-    app_id: int
+    # Under Deriv's current Options API (trading/v1/options, auth_mode="otp"),
+    # what Deriv's dashboard calls your "App ID" is an OAuth2 client_id -- a
+    # long alphanumeric string (e.g. "350V848Kr6DwMKS6qzG73"), NOT the old
+    # small integer from the legacy API (1089 etc.). This was wrongly typed
+    # as int and wrongly cast with int() in load_config() below until a
+    # live deploy crash-looped on a real app_id -- fixed; kept as plain str.
+    app_id: str
     api_token_env: str
     request_timeout_seconds: int
     max_retries: int
@@ -128,11 +134,12 @@ def load_config(path: str = "config.yaml") -> EngineConfig:
         raw = yaml.safe_load(f)
 
     api = ApiConfig(**raw["api"])
-    # DERIV_APP_ID, if set, overrides config.yaml's api.app_id (which
-    # defaults to Deriv's public demo app_id, 1089) -- lets a deployment
-    # use its own registered Deriv app without editing a committed file.
+    # DERIV_APP_ID, if set, overrides config.yaml's api.app_id -- lets a
+    # deployment use its own registered Deriv app without editing a
+    # committed file. Kept as a plain string, not cast to int: see
+    # ApiConfig.app_id's comment above for why.
     if os.environ.get("DERIV_APP_ID"):
-        api.app_id = int(os.environ["DERIV_APP_ID"])
+        api.app_id = os.environ["DERIV_APP_ID"]
     model = ModelConfig(**raw["model"])
     validation = ValidationConfig(**raw["validation"])
     risk = RiskConfig(**raw["risk"])
