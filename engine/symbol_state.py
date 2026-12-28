@@ -42,6 +42,13 @@ class ActiveTrade:
     entry_epoch: float
     expiry_epoch: float         # authoritative: trade settles once a bar at/after this epoch arrives
     stake: float
+    # Postgres `trades` row id for this open trade, set by app/live_runner.py
+    # right after it inserts the row (so settlement can update that same
+    # row rather than inserting a second one). None for research/backtest
+    # callers that never persist to storage, and for any trade opened
+    # before this field existed -- default keeps old persisted
+    # ActiveTrade-shaped runtime_state rows loadable without a TypeError.
+    trade_row_id: int | None = None
 
 
 @dataclass

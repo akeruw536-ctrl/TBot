@@ -237,7 +237,15 @@ def step(symbol: str, t: int, artifacts: PipelineArtifacts, state: SymbolState,
             payout_fraction = 0.80
             pnl = state.active_trade.stake * payout_fraction if won else -state.active_trade.stake
             state.risk_state = risk_manager.record_outcome(state.risk_state, symbol, won, pnl)
-            settlement = {"won": won, "pnl": pnl}
+            # entry/exit price and trade_row_id travel with the settlement so
+            # the caller (app/live_runner.py) can write the completed trade
+            # back to storage without re-deriving these from close_prices
+            # itself (it doesn't have exit_idx/entry_idx) -- see data/
+            # storage.py's update_trade_result().
+            settlement = {"won": won, "pnl": pnl, "entry_price": float(close_prices[entry_idx]),
+                          "exit_price": float(close_prices[exit_idx]),
+                          "trade_row_id": state.active_trade.trade_row_id,
+                          "expiry_epoch": state.active_trade.expiry_epoch}
         else:
             # Entry row has scrolled out of the current window (or some
             # other data gap) -- we genuinely don't know the outcome. Clear
@@ -262,7 +270,10 @@ def step(symbol: str, t: int, artifacts: PipelineArtifacts, state: SymbolState,
             payout_fraction = 0.80
             pnl = state.active_trade.stake * payout_fraction if won else -state.active_trade.stake
             state.risk_state = risk_manager.record_outcome(state.risk_state, symbol, won, pnl)
-            settlement = {"won": won, "pnl": pnl}
+            settlement = {"won": won, "pnl": pnl, "entry_price": float(close_prices[entry_t]),
+                          "exit_price": float(close_prices[exit_t]),
+                          "trade_row_id": state.active_trade.trade_row_id,
+                          "expiry_epoch": state.active_trade.expiry_epoch}
         state.active_trade = None
 
     # ACTIVE-TRADE BLOCK: refuse to even evaluate a new decision while a
