@@ -21,7 +21,18 @@ symbols:
 # the DERIV_API_TOKEN environment variable.
 api:
   ws_url: "wss://ws.derivws.com/websockets/v3"   # legacy fallback only, used when auth_mode=legacy
-  app_id: 1089          # Deriv's public demo app_id, fine for market-data-only use
+  # IMPORTANT: under auth_mode "otp" (the current Options API this project
+  # actually uses for anything beyond research mode), "app_id" is really an
+  # OAuth2 client_id -- a long alphanumeric string from your own registered
+  # app at https://api.deriv.com/dashboard, e.g. "350V848Kr6DwMKS6qzG73".
+  # "1089" below is the OLD legacy API's public demo app_id; it is NOT
+  # known to work against the current Options API and is left here only as
+  # an obviously-fake placeholder. Set your real one via the DERIV_APP_ID
+  # environment variable (app/config.py reads it) rather than editing this
+  # file -- research mode (data/historical.py's direct public ticks_history
+  # calls) doesn't use app_id at all, so this only matters for
+  # paper/demo/live modes, which go through execution/deriv_api.py.
+  app_id: "1089"
   api_token_env: "DERIV_API_TOKEN"
   request_timeout_seconds: 15
   max_retries: 3
