@@ -45,7 +45,7 @@ from app.config import load_config, require_live_opt_in
 from data.storage import (connect_configured, save_runtime_state, load_runtime_state,
                            save_trade, update_trade_result, update_trade_contract_id)
 from decision.trade_decision import decide_trade
-from engine.pipeline import build_pipeline_artifacts, step, PipelineArtifacts
+from engine.pipeline import build_pipeline_artifacts, step, settle_active_trade, PipelineArtifacts
 from engine.symbol_state import ActiveTrade, SymbolState
 from execution.adapters import PaperExecution, DemoExecution, LiveExecution
 from execution.deriv_api import build_client_from_config, DerivClient
@@ -86,6 +86,13 @@ STARTING_BALANCE = float(os.environ.get("ASSUMED_STARTING_BALANCE", "1000.0"))
 MARTINGALE_FACTOR = float(os.environ.get("MARTINGALE_FACTOR", "1.0"))
 MARTINGALE_LEVEL = int(os.environ.get("MARTINGALE_LEVEL", "0"))
 ALLOW_MARTINGALE = MARTINGALE_FACTOR > 1.0 and MARTINGALE_LEVEL > 0
+
+# How many recent raw ticks to fetch each cycle for monte_carlo/tick_level.py's
+# tick/second-duration probability model (2026-12-29). 2000 ticks at Deriv's
+# ~2s/tick cadence for the R_ family is a little over an hour of history --
+# comfortably enough for the regime-matched block-bootstrap pools that
+# module draws from (see its min_block_len default).
+TICK_HISTORY_COUNT = int(os.environ.get("TICK_HISTORY_COUNT", "2000"))
 
 
 def _candles_to_df(candle_dicts: list[dict]) -> pd.DataFrame:
@@ -179,11 +186,26 @@ async def _evaluate_symbol(rt: _SymbolRuntime, client: DerivClient | None, cfg, 
     symbol = rt.symbol
     t0 = time.monotonic()
     if client is not None:
-        candles_by_tf = await _fetch_all_timeframes(client, symbol, timeframes, ROLLING_WINDOW_BARS)
+        # Candles and raw ticks fetched CONCURRENTLY (same reasoning as
+        # _fetch_all_timeframes above fetching every timeframe at once) --
+        # ticks are an independent request over the same multiplexed
+        # websocket connection, so there's no reason to pay a second
+        # sequential round trip for them.
+        candles_by_tf, (tick_prices, tick_epochs) = await asyncio.gather(
+            _fetch_all_timeframes(client, symbol, timeframes, ROLLING_WINDOW_BARS),
+            client.get_tick_history(symbol, TICK_HISTORY_COUNT),
+        )
     else:
         from data.historical import simulate_ticks, build_candles
         ticks = simulate_ticks(symbol, ROLLING_WINDOW_BARS * 30, seed=int(time.time()))
         candles_by_tf = {tf: build_candles(ticks, tf) for tf in timeframes}
+        # Research/offline mode has no live tick stream, but simulate_ticks
+        # already generated one to build the candles from -- reuse its tail
+        # so the tick-level duration model (monte_carlo/tick_level.py) still
+        # gets exercised in research mode instead of silently never running.
+        tick_tail = ticks.tail(TICK_HISTORY_COUNT)
+        tick_prices = tick_tail["price"].to_numpy().tolist()
+        tick_epochs = tick_tail["epoch"].to_numpy().tolist()
     t_fetch = time.monotonic()
 
     base_candles = candles_by_tf[base_timeframe]
@@ -235,6 +257,8 @@ async def _evaluate_symbol(rt: _SymbolRuntime, client: DerivClient | None, cfg, 
         step, symbol, t, artifacts, rt.state, risk_manager, cfg.mode, cfg, close_prices,
         model_versions={"ml": rt.production_model.version_tag}, seed=int(latest_epoch),
         execution_delay_bars=execution_delay_bars,
+        tick_prices=np.asarray(tick_prices, dtype=float) if tick_prices else None,
+        tick_epochs=np.asarray(tick_epochs, dtype=float) if tick_epochs else None,
     )
     rt.cycle += 1
     t_done = time.monotonic()
@@ -270,6 +294,64 @@ async def _evaluate_symbol(rt: _SymbolRuntime, client: DerivClient | None, cfg, 
         logger.info("%s: cycle took %.1fs (fetch=%.1fs, train=%.1fs, pipeline=%.1fs)",
                      symbol, total_s, fetch_s, train_s, pipeline_s)
     return decision, settlement, latest_epoch, float(close_prices[-1])
+
+
+async def _check_fast_settlement(rt: _SymbolRuntime, client: DerivClient | None,
+                                  risk_manager: RiskManager, db_conn) -> dict | None:
+    """Polls for an expired active_trade on EVERY cycle (every
+    poll_interval_seconds, ~5s by default), independent of whether this
+    symbol's own 1-minute candle has closed yet.
+
+    WHY THIS EXISTS (2026-12-29, tick/second duration support): _evaluate_
+    symbol's full pipeline -- including step()'s own settlement check --
+    only re-runs once per NEW CLOSED CANDLE for this symbol (see its
+    latest_epoch freshness gate above). That was fine when every trade ran
+    at least 1 minute, but a 10-tick or 30-second contract can resolve in
+    well under a minute: without this, our internal risk_state/martingale
+    accounting for such a trade would lag behind its real outcome by up to
+    ~1 minute (however long until the next candle closes), staking the
+    NEXT trade -- on this symbol once it's free again, or on ANY other
+    symbol sharing the same RiskState -- off a stale win/loss streak. Note
+    this is purely about OUR OWN bookkeeping: Deriv itself settles the real
+    contract server-side at the correct instant regardless of whether our
+    engine has noticed yet.
+
+    Uses engine/pipeline.py's settle_active_trade() -- the exact same
+    win/pnl computation step()'s ordinary bar-driven settlement path uses,
+    so there's only ever one place that logic lives. Safe to call even when
+    nothing has expired (returns None immediately), and safe to call
+    alongside step()'s own settlement check: both only ever act while
+    state.active_trade is not None, so whichever one clears it first simply
+    means the other sees no active trade left to settle -- no double-
+    settlement risk."""
+    trade = rt.state.active_trade
+    if trade is None or time.time() < trade.expiry_epoch:
+        return None
+    if client is None:
+        return None   # research/offline mode has no live price feed to settle against mid-cycle
+    if trade.entry_price is None:
+        return None   # a trade persisted before entry_price existed -- step()'s own settlement path still covers it
+    try:
+        prices, _epochs = await client.get_tick_history(rt.symbol, count=1)
+    except Exception:
+        logger.exception("%s: fast settlement check couldn't fetch the latest tick price this cycle; "
+                          "will retry next cycle (step()'s own candle-driven settlement remains a backstop).",
+                          rt.symbol)
+        return None
+    if not prices:
+        return None
+    settlement = settle_active_trade(rt.state, risk_manager, rt.symbol, trade.entry_price, prices[-1])
+    if settlement.get("trade_row_id") is not None:
+        try:
+            update_trade_result(db_conn, settlement["trade_row_id"],
+                                 exit_epoch=time.time(), exit_price=settlement["exit_price"],
+                                 result="WIN" if settlement["won"] else "LOSS")
+            db_conn.commit()
+        except Exception:
+            logger.exception("%s: failed to persist fast-path trade settlement to storage (trade_row_id=%s) -- "
+                              "in-memory risk/settlement accounting is unaffected.",
+                              rt.symbol, settlement["trade_row_id"])
+    return settlement
 
 
 def _select_winners(candidates: list, runtimes: dict, max_concurrent_open_trades: int) -> tuple[list, int]:
@@ -406,6 +488,15 @@ async def run_live(symbols: list[str] | None = None, timeframes: list[str] | Non
             candidates = []   # (prob_itm, consensus_strength, symbol, decision, settlement, entry_price)
             for sym in symbols:
                 try:
+                    fast_settlement = await _check_fast_settlement(runtimes[sym], client, risk_manager, db_conn)
+                    if fast_settlement is not None:
+                        logger.info("%s: settled previous trade via fast sub-candle poll: won=%s pnl=%.4f",
+                                    sym, fast_settlement["won"], fast_settlement["pnl"])
+                except Exception:
+                    logger.exception("%s: fast settlement poll raised; continuing with normal evaluation "
+                                      "(step()'s own candle-driven settlement remains a backstop).", sym)
+
+                try:
                     decision, settlement, epoch, entry_price = await _evaluate_symbol(
                         runtimes[sym], client, cfg, timeframes, base_timeframe,
                         primary_horizon_name, primary_horizon_bars, risk_manager, db_conn,
@@ -481,9 +572,15 @@ async def run_live(symbols: list[str] | None = None, timeframes: list[str] | Non
                 # no matter how many trades Deriv's own reports showed.
                 trade_row_id = None
                 try:
-                    bar_secs = TIMEFRAME_SECONDS.get(base_timeframe, 60)
-                    expiry_seconds = (int(winner_decision.selected_expiry_bars * bar_secs)
-                                       if winner_decision.selected_expiry_bars else None)
+                    # 2026-12-29: expiry_seconds now comes straight from the
+                    # decision's own resolved wall-clock duration
+                    # (selected_expiry_seconds, unit-agnostic across
+                    # ticks/seconds/minutes) instead of being derived from
+                    # selected_expiry_bars * the base timeframe's seconds --
+                    # that derivation assumed every trade ran in whole
+                    # 1-minute-bar multiples, which is no longer true.
+                    expiry_seconds = (int(round(winner_decision.selected_expiry_seconds))
+                                       if winner_decision.selected_expiry_seconds else None)
                     active = runtimes[sym].state.active_trade
                     trade_row_id = save_trade(
                         db_conn, symbol=sym, signal_id=None, mode=cfg.mode,

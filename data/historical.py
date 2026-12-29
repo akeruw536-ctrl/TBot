@@ -119,12 +119,39 @@ def _vol_key(symbol: str) -> str:
     return digits if digits in VOLATILITY_MAP else "100"
 
 
+def _stable_symbol_offset(symbol: str) -> int:
+    """A per-symbol RNG seed offset that is actually stable across process
+    launches -- unlike Python's built-in hash(), which has been randomized
+    per-process for str since Python 3.3 (PYTHONHASHSEED) specifically to
+    prevent it from being relied on this way. simulate_ticks() used
+    hash(symbol) % 10_000 here, which silently meant its documented
+    reproducibility (same seed -> same synthetic data) only ever held
+    WITHIN one process -- restart the interpreter (a new pytest run, a new
+    shell, Railway redeploying the research/paper worker) and the exact same
+    seed produced a DIFFERENT tick series, because hash("R_10") itself
+    differs every launch.
+
+    Found 2026-12-29 while chasing an intermittently-failing test
+    (test_active_trade_blocking_structurally_prevents_overlap) that a fixed
+    seed=3 should have made fully deterministic: bisecting confirmed
+    PYTHONHASHSEED alone (not sklearn, not any other RNG) explained every
+    run-to-run difference -- n_trades for the exact same call ranged from 5
+    to 62 across five different hash seeds, and was perfectly reproducible
+    across repeated process launches once PYTHONHASHSEED was held fixed.
+    This is a real, pre-existing reproducibility gap in offline/research
+    backtests (unrelated to live trading, which uses real Deriv data, never
+    this function) -- zlib.crc32 is a plain deterministic checksum with no
+    such per-process randomization, so it replaces hash() here."""
+    import zlib
+    return zlib.crc32(symbol.encode("utf-8")) % 10_000
+
+
 def simulate_ticks(symbol: str, count: int, seed: int = 42) -> pd.DataFrame:
     """Synthetic fixed-volatility random walk approximating Deriv's published
     generation process, for offline pipeline testing without network access.
     NOT a claim this matches real Deriv feeds exactly -- it exists purely to
     exercise the rest of the pipeline end-to-end before/without live data."""
-    rng = np.random.default_rng(seed + hash(symbol) % 10_000)
+    rng = np.random.default_rng(seed + _stable_symbol_offset(symbol))
     vol = VOLATILITY_MAP[_vol_key(symbol)]
     # Deriv quotes ticks roughly every 2 seconds for the R_ family.
     dt = 2.0

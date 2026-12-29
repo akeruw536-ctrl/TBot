@@ -98,7 +98,7 @@ def decide_trade(*, symbol: str, epoch: float, mode: str,
         return no_trade(f"Structural obstacle too close in the {proposed} direction (risk={obstacle_risk:.3f}).")
 
     # Gate 6: Monte Carlo expiry selection found nothing robust enough.
-    if expiry_selection.selected_horizon_bars is None:
+    if expiry_selection.selected_unit is None:
         return no_trade(f"No stable expiry region found. {expiry_selection.reason}")
 
     # Gate 7: risk manager -- daily loss / cooldown / concurrency limits.
@@ -111,8 +111,8 @@ def decide_trade(*, symbol: str, epoch: float, mode: str,
     reason = (f"{proposed} on {symbol}: fusion consensus={consensus:.3f}, regime={regime_row.get('regime_label')} "
               f"(conf={regime_row.get('regime_confidence', float('nan')):.3f}), entry_quality={eq_score:.3f}, "
               f"anomaly={anomaly_score:.3f}, obstacle_risk={obstacle_risk:.3f}, "
-              f"expiry={expiry_selection.selected_horizon_bars} bars "
-              f"(prob_itm={expiry_selection.selected_prob_itm:.3f}, "
+              f"expiry={expiry_selection.selected_count}{expiry_selection.selected_unit} "
+              f"(~{expiry_selection.selected_expiry_seconds:.1f}s, prob_itm={expiry_selection.selected_prob_itm:.3f}, "
               f"plateau={expiry_selection.plateau_width_bars} candidates).")
 
     return TradeDecision(
@@ -120,7 +120,9 @@ def decide_trade(*, symbol: str, epoch: float, mode: str,
         consensus_strength=consensus, regime_label=regime_row.get("regime_label", "UNKNOWN"),
         regime_confidence=regime_row.get("regime_confidence", float("nan")),
         entry_quality_score=eq_score, anomaly_score=anomaly_score, obstacle_risk=obstacle_risk,
-        selected_expiry_bars=expiry_selection.selected_horizon_bars,
+        selected_expiry_unit=expiry_selection.selected_unit,
+        selected_expiry_count=expiry_selection.selected_count,
+        selected_expiry_seconds=expiry_selection.selected_expiry_seconds,
         selected_expiry_prob_itm=expiry_selection.selected_prob_itm,
         expiry_plateau_width=expiry_selection.plateau_width_bars,
         stake=stake, model_versions=model_versions,

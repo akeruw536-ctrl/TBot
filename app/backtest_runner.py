@@ -39,7 +39,7 @@ from fusion.anomaly import build_anomaly_scores
 from fusion.entry_quality import score_entry_quality
 from fusion.fusion import fuse_signals, FusionWeights, CALL, PUT, NO_TRADE
 from monte_carlo.engine import simulate_expiry_outcomes
-from monte_carlo.expiry_selector import select_robust_expiry
+from monte_carlo.expiry_selector import DurationCandidateOutcome, select_robust_expiry
 from decision.trade_decision import decide_trade
 from risk.risk_manager import RiskManager, RiskState
 
@@ -133,7 +133,19 @@ def run_paper_backtest(symbol: str = "R_10", n_ticks: int = 300000, timeframe: s
             hist_returns = returns_full[:t]  # strictly causal: only data before this decision bar
             outcomes = simulate_expiry_outcomes(hist_returns, list(mc_candidate_horizons),
                                                  n_sims=mc_n_sims, block_size=mc_block_size, seed=seed + t)
-            expiry_selection = select_robust_expiry(outcomes, direction=fusion_out["fusion_direction"])
+            # This legacy path (superseded by engine/pipeline.py's
+            # run_pipeline_backtest -- see that module's docstring) only
+            # ever simulates 1-minute-bar horizons, so each bar converts to
+            # exactly 60 wall-clock seconds for the now unit-aware selector
+            # (2026-12-29: select_robust_expiry compares candidates across
+            # ticks/seconds/minutes by wall_clock_seconds; this path has no
+            # tick-level data to offer it, so it only ever supplies minute
+            # candidates).
+            candidates = [DurationCandidateOutcome(unit="m", count=o.horizon_bars,
+                                                    wall_clock_seconds=float(o.horizon_bars * 60),
+                                                    prob_itm_call=o.prob_itm_call, prob_itm_put=o.prob_itm_put)
+                          for o in outcomes]
+            expiry_selection = select_robust_expiry(candidates, direction=fusion_out["fusion_direction"])
 
         decision = decide_trade(
             symbol=symbol, epoch=float(feats["epoch"].iloc[t]) if "epoch" in feats.columns else float(t),
@@ -147,7 +159,8 @@ def run_paper_backtest(symbol: str = "R_10", n_ticks: int = 300000, timeframe: s
 
         if decision.direction != NO_TRADE:
             risk_state = risk_manager.register_open_trade(risk_state, symbol)
-            h = decision.selected_expiry_bars or primary_horizon_bars
+            h = (int(round(decision.selected_expiry_seconds / 60)) if decision.selected_expiry_seconds
+                 else primary_horizon_bars) or primary_horizon_bars
             if t + h >= len(close):
                 risk_state.open_trade_count_by_symbol[symbol] = max(
                     0, risk_state.open_trade_count_by_symbol.get(symbol, 0) - 1)

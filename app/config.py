@@ -75,7 +75,23 @@ class DecisionConfig:
 class MonteCarloConfig:
     n_sims: int = 5000
     block_size: int = 10
-    candidate_horizons_bars: list = field(default_factory=lambda: [1, 2, 3, 5, 10, 15, 20, 30])
+    # Duration menu (2026-12-29: ticks/seconds/minutes, replacing the old
+    # up-to-30-minute, bar-only candidate set -- see monte_carlo/
+    # tick_level.py and monte_carlo/expiry_selector.py's module docstrings).
+    # candidate_horizons_bars is now capped at 5 one-minute bars (no trade
+    # ever runs longer than 5 minutes); candidate_ticks/candidate_seconds
+    # feed the new tick-level simulator instead. Tick-count and second
+    # defaults assume Deriv's commonly documented Rise/Fall constraints for
+    # synthetic indices (5-10 ticks; seconds in multiples of 15, up to 30) --
+    # if a specific symbol's actual proposal constraints differ, Deriv's own
+    # proposal call will reject an invalid duration/unit combination rather
+    # than silently misbehaving (see execution/adapters.py), so adjust these
+    # lists to match what that account/symbol actually accepts.
+    candidate_horizons_bars: list = field(default_factory=lambda: [1, 2, 3, 4, 5])
+    candidate_ticks: list = field(default_factory=lambda: [5, 6, 7, 8, 9, 10])
+    candidate_seconds: list = field(default_factory=lambda: [15, 30])
+    tick_block_size: int = 5          # bootstrap block size, in ticks (much finer than the bar block_size above)
+    tick_min_block_len: int = 50      # minimum contiguous regime-matched run length, in ticks, to trust as a pool
     min_prob_to_trade: float = 0.52
     plateau_tolerance: float = 0.03
 

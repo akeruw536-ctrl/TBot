@@ -49,11 +49,17 @@ class ConditionalExpiryOutcome:
     conditioning: str                # "regime_matched" or "unconditional_fallback"
 
 
-def _contiguous_regime_blocks(returns: np.ndarray, regime_labels: np.ndarray, target_regime: str,
-                               min_block_len: int) -> list[np.ndarray]:
+def contiguous_regime_blocks(returns: np.ndarray, regime_labels: np.ndarray, target_regime: str,
+                              min_block_len: int) -> list[np.ndarray]:
     """Finds contiguous runs where regime_labels == target_regime, of at
     least min_block_len, and returns the corresponding return sub-arrays --
-    the pool block_bootstrap draws from, instead of the full history."""
+    the pool block_bootstrap draws from, instead of the full history.
+
+    Purely array-index based: works identically whether `returns`/
+    `regime_labels` are per-bar (the original use here) or per-tick (2026-
+    12-29's monte_carlo/tick_level.py, which maps each tick to its
+    containing bar's regime label before calling this) -- nothing about the
+    logic assumes any particular step granularity."""
     blocks = []
     n = len(regime_labels)
     i = 0
@@ -70,8 +76,35 @@ def _contiguous_regime_blocks(returns: np.ndarray, regime_labels: np.ndarray, ta
     return blocks
 
 
-def _block_bootstrap_from_pool(block_pool: list[np.ndarray], horizon_bars: int, n_sims: int,
-                                block_size: int, rng: np.random.Generator) -> np.ndarray:
+def mean_standard_error_of_pool(block_pool: list[np.ndarray], block_size: int) -> float:
+    """The pool-mean standard-error figure the mean-uncertainty correction
+    (see apply_mean_uncertainty_correction and simulate_conditional_outcomes'
+    docstring below for the full incident writeup) is built from. Pulled out
+    on its own so monte_carlo/tick_level.py can compute and apply the exact
+    same correction at tick granularity instead of reimplementing it --
+    that bug cost real production trades once already; it must not be
+    reintroduced at a second granularity by copy-pasting the math slightly
+    differently."""
+    all_pool_returns = np.concatenate(block_pool)
+    pool_std = float(all_pool_returns.std())
+    effective_blocks = max(sum(len(b) for b in block_pool) / block_size, 1.0)
+    return pool_std / np.sqrt(effective_blocks)
+
+
+def apply_mean_uncertainty_correction(paths: np.ndarray, mean_standard_error: float,
+                                       rng: np.random.Generator) -> np.ndarray:
+    """ADDS a per-simulated-path shock on top of `paths` (never subtracts
+    the pool's own point-estimate mean back out -- see the long comment in
+    simulate_conditional_outcomes for why that was a real bug the first time
+    this was written). `paths` has shape (n_sims, n_steps); one shock is
+    drawn per simulated path and broadcast across all of that path's steps,
+    exactly like the original bar-level fix."""
+    mu_shift = rng.normal(0.0, mean_standard_error, size=(paths.shape[0], 1))
+    return paths + mu_shift
+
+
+def block_bootstrap_from_pool(block_pool: list[np.ndarray], horizon_bars: int, n_sims: int,
+                               block_size: int, rng: np.random.Generator) -> np.ndarray:
     """VECTORIZED (2026-12-28): this used to be a `for sim in range(n_sims)`
     Python loop with a nested per-block loop inside it, each iteration
     making two scalar numpy RNG calls (rng.choice, rng.integers) -- with the
@@ -143,7 +176,7 @@ def simulate_conditional_outcomes(returns: np.ndarray, regime_labels: np.ndarray
     positive fractional return distances (e.g. from models/structural_targets.py,
     converted out of ATR units) -- None disables that barrier check."""
     rng_base = np.random.default_rng(seed)
-    regime_blocks = _contiguous_regime_blocks(returns, regime_labels, current_regime, min_block_len)
+    regime_blocks = contiguous_regime_blocks(returns, regime_labels, current_regime, min_block_len)
     conditioning = "regime_matched"
     block_pool = regime_blocks
     if sum(len(b) for b in block_pool) < block_size * 10:
@@ -185,25 +218,16 @@ def simulate_conditional_outcomes(returns: np.ndarray, regime_labels: np.ndarray
     # one. Variance, autocorrelation and tail shape (what target/
     # invalidation barrier hits actually depend on) are completely
     # unaffected -- only the net directional drift is corrected.
-    all_pool_returns = np.concatenate(block_pool)
-    pool_std = float(all_pool_returns.std())
-    effective_blocks = max(sum(len(b) for b in block_pool) / block_size, 1.0)
-    mean_standard_error = pool_std / np.sqrt(effective_blocks)
+    mean_standard_error = mean_standard_error_of_pool(block_pool, block_size)
 
     results = []
     for h in candidate_horizons_bars:
         rng = np.random.default_rng(rng_base.integers(0, 2**31 - 1))
         try:
-            paths = _block_bootstrap_from_pool(block_pool, h, n_sims, block_size, rng)
+            paths = block_bootstrap_from_pool(block_pool, h, n_sims, block_size, rng)
         except ValueError:
             continue
-        # mu_shift is ADDED ON TOP OF the existing bootstrap draw, not used
-        # to replace it: `paths` already carries the pool's own point-
-        # estimate mean (that's what block bootstrap resampling reproduces
-        # on average), so subtracting pool_mean here would erase the real
-        # estimate entirely rather than widening it by its own uncertainty.
-        mu_shift = rng.normal(0.0, mean_standard_error, size=(n_sims, 1))
-        paths = paths + mu_shift
+        paths = apply_mean_uncertainty_correction(paths, mean_standard_error, rng)
         cum_returns = np.cumprod(1.0 + paths, axis=1) - 1.0
         final_return = cum_returns[:, -1]
 

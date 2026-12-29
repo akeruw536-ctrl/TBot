@@ -27,7 +27,17 @@ class TradeDecision:
     anomaly_score: float = float("nan")
     obstacle_risk: float = float("nan")
 
-    selected_expiry_bars: int | None = None
+    # Duration (2026-12-29: ticks/seconds/minutes, replacing the old
+    # minutes-only "bars" model). selected_expiry_unit is "t"/"s"/"m";
+    # selected_expiry_count is that unit's own count (e.g. 10 for "10
+    # ticks"); selected_expiry_seconds is the resolved real-world duration
+    # (exact for "s", measured-estimate for "t", exact multiple-of-60 for
+    # "m") -- the one value every downstream consumer (execution/
+    # adapters.py's proposal request, engine/pipeline.py's expiry_epoch,
+    # app/live_runner.py's persisted expiry_seconds) should actually use.
+    selected_expiry_unit: str | None = None
+    selected_expiry_count: int | None = None
+    selected_expiry_seconds: float | None = None
     selected_expiry_prob_itm: float = float("nan")
     expiry_plateau_width: int = 0
 

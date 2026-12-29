@@ -55,7 +55,8 @@ from models.statistical import build_statistical_pattern_features
 from models.structural_targets import build_structural_obstacles
 from models.targets import build_labels
 from monte_carlo.conditional import simulate_conditional_outcomes
-from monte_carlo.expiry_selector import select_robust_expiry
+from monte_carlo.expiry_selector import DurationCandidateOutcome, select_robust_expiry
+from monte_carlo.tick_level import simulate_tick_level_outcomes
 from regime.classifier import classify_regime
 from risk.risk_manager import RiskManager, RiskState
 
@@ -204,10 +205,41 @@ def _locate_epoch(epochs: np.ndarray, target_epoch: float, bar_seconds: float) -
     return idx
 
 
+def settle_active_trade(state: SymbolState, risk_manager: RiskManager, symbol: str,
+                         entry_price: float, exit_price: float, payout_fraction: float = 0.80) -> dict:
+    """Computes win/loss + PnL for state.active_trade given its actual entry
+    and exit prices, applies it to risk_state via record_outcome, clears
+    active_trade, and returns the settlement dict in the same shape step()
+    has always produced.
+
+    PULLED OUT ON ITS OWN (2026-12-29, tick/second duration support): a
+    tick/second contract can resolve in a few seconds -- far sooner than the
+    next 1-minute candle close that would otherwise trigger step()'s
+    settlement check -- so app/live_runner.py now ALSO polls for an expired
+    active_trade on every cycle (every poll_interval_seconds, independent of
+    whether a new candle has closed) using the latest live tick price, and
+    needs the exact same win/pnl logic step()'s own bar-driven settlement
+    path uses. Factoring it out here means there is only ever one place
+    that logic lives, rather than a second copy that could quietly drift out
+    of sync with this one (and, concretely, risk/martingale state would
+    otherwise be stale for up to ~poll_interval_seconds * missed cycles on
+    every sub-minute trade if nothing polled faster than the candle cadence)."""
+    trade = state.active_trade
+    won = (exit_price > entry_price) if trade.direction == CALL else (exit_price < entry_price)
+    pnl = trade.stake * payout_fraction if won else -trade.stake
+    state.risk_state = risk_manager.record_outcome(state.risk_state, symbol, won, pnl)
+    settlement = {"won": won, "pnl": pnl, "entry_price": entry_price, "exit_price": exit_price,
+                  "trade_row_id": trade.trade_row_id, "expiry_epoch": trade.expiry_epoch}
+    state.active_trade = None
+    return settlement
+
+
 def step(symbol: str, t: int, artifacts: PipelineArtifacts, state: SymbolState,
          risk_manager: RiskManager, mode: str, cfg: EngineConfig, close_prices: np.ndarray,
          model_versions: dict, execution_delay_bars: int = 0,
-         seed: int | None = None) -> tuple[TradeDecision, dict | None]:
+         seed: int | None = None,
+         tick_prices: np.ndarray | None = None,
+         tick_epochs: np.ndarray | None = None) -> tuple[TradeDecision, dict | None]:
     """One bar's worth of the full pipeline, respecting active-trade
     blocking. `t` indexes into `artifacts.merged_feats`/`close_prices`.
     Returns (decision, settlement) -- settlement is None unless a
@@ -229,25 +261,26 @@ def step(symbol: str, t: int, artifacts: PipelineArtifacts, state: SymbolState,
             and epoch >= state.active_trade.expiry_epoch:
         epochs = artifacts.merged_feats["epoch"].to_numpy()
         bar_secs = _bar_seconds(artifacts.merged_feats["epoch"])
-        entry_idx = _locate_epoch(epochs, state.active_trade.entry_epoch, bar_secs)
         exit_idx = _locate_epoch(epochs, state.active_trade.expiry_epoch, bar_secs)
-        if entry_idx is not None and exit_idx is not None and exit_idx < len(close_prices) and entry_idx < len(close_prices):
-            actual_return = (close_prices[exit_idx] - close_prices[entry_idx]) / close_prices[entry_idx]
-            won = (actual_return > 0) if state.active_trade.direction == CALL else (actual_return < 0)
-            payout_fraction = 0.80
-            pnl = state.active_trade.stake * payout_fraction if won else -state.active_trade.stake
-            state.risk_state = risk_manager.record_outcome(state.risk_state, symbol, won, pnl)
-            # entry/exit price and trade_row_id travel with the settlement so
-            # the caller (app/live_runner.py) can write the completed trade
-            # back to storage without re-deriving these from close_prices
-            # itself (it doesn't have exit_idx/entry_idx) -- see data/
-            # storage.py's update_trade_result().
-            settlement = {"won": won, "pnl": pnl, "entry_price": float(close_prices[entry_idx]),
-                          "exit_price": float(close_prices[exit_idx]),
-                          "trade_row_id": state.active_trade.trade_row_id,
-                          "expiry_epoch": state.active_trade.expiry_epoch}
+        # entry_price now travels directly on ActiveTrade (2026-12-29,
+        # tick/second duration support -- see engine/symbol_state.py), so it
+        # no longer needs to be re-located by epoch here; fall back to the
+        # old epoch-lookup only for a trade persisted before that field
+        # existed (entry_price is None), so an in-flight trade across a
+        # deploy still settles instead of being silently dropped.
+        entry_price = state.active_trade.entry_price
+        if entry_price is None:
+            entry_idx = _locate_epoch(epochs, state.active_trade.entry_epoch, bar_secs)
+            if entry_idx is not None and entry_idx < len(close_prices):
+                entry_price = float(close_prices[entry_idx])
+        if entry_price is not None and exit_idx is not None and exit_idx < len(close_prices):
+            # entry/exit price and trade_row_id travel with the settlement
+            # so the caller (app/live_runner.py) can write the completed
+            # trade back to storage without re-deriving these itself -- see
+            # data/storage.py's update_trade_result().
+            settlement = settle_active_trade(state, risk_manager, symbol, entry_price, float(close_prices[exit_idx]))
         else:
-            # Entry row has scrolled out of the current window (or some
+            # Entry/exit row has scrolled out of the current window (or some
             # other data gap) -- we genuinely don't know the outcome. Clear
             # the trade anyway: leaving it active would permanently block
             # this symbol (the original bug), and fabricating a result
@@ -255,8 +288,7 @@ def step(symbol: str, t: int, artifacts: PipelineArtifacts, state: SymbolState,
             # project. settlement stays None; the gap is still logged by
             # the caller as "no settlement reported" rather than silently
             # swallowed.
-            pass
-        state.active_trade = None
+            state.active_trade = None
     elif state.active_trade is not None and "epoch" not in artifacts.merged_feats.columns \
             and t >= state.active_trade.expiry_bar_index:
         # No epoch column available at all (shouldn't happen outside
@@ -264,17 +296,13 @@ def step(symbol: str, t: int, artifacts: PipelineArtifacts, state: SymbolState,
         # index-based check rather than never settling.
         entry_t = state.active_trade.entry_bar_index
         exit_t = state.active_trade.expiry_bar_index
-        if exit_t < len(close_prices):
-            actual_return = (close_prices[exit_t] - close_prices[entry_t]) / close_prices[entry_t]
-            won = (actual_return > 0) if state.active_trade.direction == CALL else (actual_return < 0)
-            payout_fraction = 0.80
-            pnl = state.active_trade.stake * payout_fraction if won else -state.active_trade.stake
-            state.risk_state = risk_manager.record_outcome(state.risk_state, symbol, won, pnl)
-            settlement = {"won": won, "pnl": pnl, "entry_price": float(close_prices[entry_t]),
-                          "exit_price": float(close_prices[exit_t]),
-                          "trade_row_id": state.active_trade.trade_row_id,
-                          "expiry_epoch": state.active_trade.expiry_epoch}
-        state.active_trade = None
+        entry_price = state.active_trade.entry_price
+        if entry_price is None and entry_t < len(close_prices):
+            entry_price = float(close_prices[entry_t])
+        if entry_price is not None and exit_t < len(close_prices):
+            settlement = settle_active_trade(state, risk_manager, symbol, entry_price, float(close_prices[exit_t]))
+        else:
+            state.active_trade = None
 
     # ACTIVE-TRADE BLOCK: refuse to even evaluate a new decision while a
     # trade on this symbol is still open -- the fix for spec section 22.
@@ -322,23 +350,67 @@ def step(symbol: str, t: int, artifacts: PipelineArtifacts, state: SymbolState,
                 target_pct = float(min(obstacle_atr, 3.0) * atr_pct)   # structural obstacle as the target
             invalidation_pct = float(1.5 * atr_pct)                     # fixed-ATR invalidation distance
 
-        outcomes = simulate_conditional_outcomes(
+        bar_secs_for_candidates = (_bar_seconds(artifacts.merged_feats["epoch"])
+                                    if "epoch" in artifacts.merged_feats.columns else 60.0)
+        bar_outcomes = simulate_conditional_outcomes(
             hist_returns, regime_labels_hist, current_regime, cfg.monte_carlo.candidate_horizons_bars,
             direction=fusion_row["fusion_direction"], target_distance_pct=target_pct,
             invalidation_distance_pct=invalidation_pct, n_sims=cfg.monte_carlo.n_sims,
             block_size=cfg.monte_carlo.block_size, seed=seed,
         )
-        expiry_selection = select_robust_expiry(outcomes, direction=fusion_row["fusion_direction"],
+        candidates = [
+            DurationCandidateOutcome(unit="m", count=o.horizon_bars,
+                                      wall_clock_seconds=o.horizon_bars * bar_secs_for_candidates,
+                                      prob_itm_call=o.prob_itm_call, prob_itm_put=o.prob_itm_put,
+                                      prob_target_hit=(o.prob_target_hit if o.prob_target_hit == o.prob_target_hit else None),
+                                      prob_invalidation_hit=(o.prob_invalidation_hit
+                                                              if o.prob_invalidation_hit == o.prob_invalidation_hit else None))
+            for o in bar_outcomes
+        ]
+
+        # Tick/second-duration candidates (2026-12-29): a REAL tick-level
+        # probability model (monte_carlo/tick_level.py), bootstrapped from
+        # the live raw tick stream handed to step() by app/live_runner.py --
+        # NOT an approximation derived from the 1-minute bar model above,
+        # which is answering a different question (what happens over a full
+        # minute) than a 10-tick or 30-second contract needs answered.
+        # Requires at least one prior bar to label ticks with a regime (see
+        # monte_carlo/tick_level.py's map_ticks_to_bar_regimes); skipped
+        # gracefully (not an error) during the first bar or two of a fresh
+        # symbol, same warm-up tolerance the rest of this pipeline already
+        # has for regime/ML/anomaly state.
+        tick_outcomes = []
+        if tick_prices is not None and tick_epochs is not None and len(tick_prices) > 1 \
+                and "epoch" in artifacts.merged_feats.columns:
+            bar_epochs_hist = artifacts.merged_feats["epoch"].iloc[:t].to_numpy()
+            bar_regime_labels_hist = regime_labels_hist
+            if len(bar_epochs_hist) > 0:
+                tick_outcomes = simulate_tick_level_outcomes(
+                    tick_prices, tick_epochs, bar_epochs_hist, bar_regime_labels_hist, current_regime,
+                    direction=fusion_row["fusion_direction"],
+                    candidate_ticks=cfg.monte_carlo.candidate_ticks,
+                    candidate_seconds=cfg.monte_carlo.candidate_seconds,
+                    n_sims=cfg.monte_carlo.n_sims, block_size=cfg.monte_carlo.tick_block_size,
+                    min_block_len=cfg.monte_carlo.tick_min_block_len, seed=seed,
+                )
+                candidates += [
+                    DurationCandidateOutcome(unit=o.unit, count=o.count, wall_clock_seconds=o.wall_clock_seconds,
+                                              prob_itm_call=o.prob_itm_call, prob_itm_put=o.prob_itm_put)
+                    for o in tick_outcomes
+                ]
+
+        expiry_selection = select_robust_expiry(candidates, direction=fusion_row["fusion_direction"],
                                                  min_prob=cfg.monte_carlo.min_prob_to_trade,
                                                  tolerance=cfg.monte_carlo.plateau_tolerance)
-        if outcomes:
+        if candidates:
+            conditioning = (tick_outcomes[0].conditioning if tick_outcomes
+                             else (bar_outcomes[0].conditioning if bar_outcomes else "n/a"))
             snapshot["monte_carlo"] = {
-                "conditioning": outcomes[0].conditioning,
-                "candidates": [{"horizon_bars": o.horizon_bars, "prob_itm_call": o.prob_itm_call,
-                                 "prob_itm_put": o.prob_itm_put, "prob_target_hit": o.prob_target_hit,
-                                 "prob_invalidation_hit": o.prob_invalidation_hit,
-                                 "time_to_target_median_bars": o.time_to_target_median_bars}
-                                for o in outcomes],
+                "conditioning": conditioning,
+                "candidates": [{"unit": c.unit, "count": c.count, "wall_clock_seconds": c.wall_clock_seconds,
+                                 "prob_itm_call": c.prob_itm_call, "prob_itm_put": c.prob_itm_put,
+                                 "prob_target_hit": c.prob_target_hit, "prob_invalidation_hit": c.prob_invalidation_hit}
+                                for c in candidates],
             }
 
     decision = decide_trade(
@@ -352,19 +424,32 @@ def step(symbol: str, t: int, artifacts: PipelineArtifacts, state: SymbolState,
     )
 
     if decision.direction != NO_TRADE:
-        h = decision.selected_expiry_bars or 5
+        # duration_seconds is now the authoritative, unit-agnostic value
+        # (2026-12-29: ticks/seconds/minutes) -- expiry_epoch is computed
+        # directly from it, exactly, regardless of unit. entry_bar_index/
+        # expiry_bar_index remain only for debug display and for the
+        # bar-stepping backtester (which has no finer-than-1-bar historical
+        # data to settle a sub-bar-length contract against, so a tick/second
+        # duration necessarily rounds UP to "the next bar" there -- live
+        # mode settles it properly via the real wall-clock expiry_epoch and
+        # app/live_runner.py's fast settlement-poll path instead).
+        duration_seconds = decision.selected_expiry_seconds or 300.0   # 5-minute fallback matches the new cap
+        bar_secs = _bar_seconds(artifacts.merged_feats["epoch"]) if "epoch" in artifacts.merged_feats.columns else 60.0
+        h = max(1, int(round(duration_seconds / bar_secs)))
         entry_t = t + execution_delay_bars   # spec section 23: signal time != execution time
         exit_t = entry_t + h
-        bar_secs = _bar_seconds(artifacts.merged_feats["epoch"]) if "epoch" in artifacts.merged_feats.columns else 60.0
         if "epoch" in artifacts.merged_feats.columns and entry_t < len(artifacts.merged_feats):
             entry_epoch_actual = float(artifacts.merged_feats["epoch"].iloc[entry_t])
         else:
             entry_epoch_actual = epoch + execution_delay_bars * bar_secs
-        expiry_epoch = entry_epoch_actual + h * bar_secs
+        expiry_epoch = entry_epoch_actual + duration_seconds
+        entry_price_actual = float(close_prices[entry_t]) if entry_t < len(close_prices) else float(close_prices[-1])
         state.risk_state = risk_manager.register_open_trade(state.risk_state, symbol)
         state.active_trade = ActiveTrade(symbol=symbol, direction=decision.direction,
                                           entry_bar_index=entry_t, expiry_bar_index=exit_t,
                                           entry_epoch=entry_epoch_actual, expiry_epoch=expiry_epoch,
-                                          stake=decision.stake)
+                                          stake=decision.stake, entry_price=entry_price_actual,
+                                          expiry_unit=decision.selected_expiry_unit or "m",
+                                          expiry_count=decision.selected_expiry_count)
 
     return decision, settlement

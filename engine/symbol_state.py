@@ -49,6 +49,21 @@ class ActiveTrade:
     # before this field existed -- default keeps old persisted
     # ActiveTrade-shaped runtime_state rows loadable without a TypeError.
     trade_row_id: int | None = None
+    # entry_price: carried directly on the trade (2026-12-29, tick/second
+    # duration support) rather than re-derived later by locating entry_epoch
+    # in a freshly-refetched candle window -- that lookup only works at
+    # 1-minute-bar resolution, but a tick/second contract can now settle via
+    # a live tick price fetched independent of any candle close (see
+    # app/live_runner.py's fast settlement-poll path and engine/
+    # pipeline.py's settle_active_trade()). None only for trades opened
+    # before this field existed.
+    entry_price: float | None = None
+    # expiry_unit/expiry_count: "t" (ticks), "s" (seconds) or "m" (minutes)
+    # plus the candidate's own count -- debug/display/audit only (mirrors
+    # entry_bar_index/expiry_bar_index above); expiry_epoch remains the one
+    # authoritative value settlement is actually checked against.
+    expiry_unit: str = "m"
+    expiry_count: int | None = None
 
 
 @dataclass

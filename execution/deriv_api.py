@@ -467,19 +467,31 @@ class DerivClient:
         out.sort(key=lambda c: c["epoch"])
         return out
 
-    async def get_tick_history(self, symbol: str, count: int) -> list[float]:
+    async def get_tick_history(self, symbol: str, count: int) -> tuple[list[float], list[float]]:
+        """Returns (prices, epochs) -- both parallel arrays from Deriv's
+        ticks_history response. FIXED 2026-12-29: this used to discard the
+        `times` array Deriv's API actually returns alongside `prices`,
+        keeping only prices. That was fine when nothing in the project
+        modeled anything finer than a 1-minute bar, but tick/second-duration
+        contracts (monte_carlo/tick_level.py) need the REAL inter-tick
+        timing -- to estimate how many ticks fit in N wall-clock seconds --
+        not an assumed fixed tick cadence, which Deriv's synthetic indices
+        do not actually have."""
         resp = await self.send({
             "ticks_history": symbol, "style": "ticks", "end": "latest",
             "count": min(int(count), 5000),
         })
-        prices = (resp.get("history") or {}).get("prices") or []
-        out = []
-        for p in prices:
+        history = resp.get("history") or {}
+        raw_prices = history.get("prices") or []
+        raw_times = history.get("times") or []
+        prices, epochs = [], []
+        for p, t in zip(raw_prices, raw_times):
             try:
-                out.append(float(p))
+                prices.append(float(p))
+                epochs.append(float(t))
             except (TypeError, ValueError):
                 continue
-        return out
+        return prices, epochs
 
     async def subscribe_candles(self, symbol: str, granularity_seconds: int, count: int, callback) -> str:
         key = f"candles:{symbol}:{granularity_seconds}"

@@ -82,13 +82,23 @@ def render_symbol_intelligence(symbol: str, latest_decision: TradeDecision, pric
     if mc:
         lines.append(f" Monte Carlo ({mc['conditioning']}), candidate durations:")
         for c in mc["candidates"]:
-            lines.append(f"   h={c['horizon_bars']:>4d} bars  prob_itm_call={c['prob_itm_call']:.3f}  "
+            # target_hit/invalidation_hit are only computed for minute-bar
+            # candidates (monte_carlo/conditional.py); tick/second
+            # candidates (monte_carlo/tick_level.py, 2026-12-29) carry no
+            # structural-barrier data, so both are shown as "n/a" there
+            # rather than raising a KeyError.
+            target_hit = c.get("prob_target_hit")
+            invalidation_hit = c.get("prob_invalidation_hit")
+            lines.append(f"   duration={c['count']:>4}{c['unit']:<1}  prob_itm_call={c['prob_itm_call']:.3f}  "
                          f"prob_itm_put={c['prob_itm_put']:.3f}  "
-                         f"target_hit={c['prob_target_hit']:.3f}  invalidation_hit={c['prob_invalidation_hit']:.3f}")
+                         f"target_hit={'n/a' if target_hit is None else f'{target_hit:.3f}'}  "
+                         f"invalidation_hit={'n/a' if invalidation_hit is None else f'{invalidation_hit:.3f}'}")
     else:
         lines.append(" Monte Carlo: not run (no directional candidate)")
 
+    duration = (f"{latest_decision.selected_expiry_count}{latest_decision.selected_expiry_unit}"
+                if latest_decision.selected_expiry_unit else "n/a")
     lines.append(f" FINAL DECISION: {latest_decision.direction}  "
-                 f"duration={latest_decision.selected_expiry_bars}  reason=\"{latest_decision.reason}\"")
+                 f"duration={duration}  reason=\"{latest_decision.reason}\"")
     lines.append("=" * 78)
     return "\n".join(lines)

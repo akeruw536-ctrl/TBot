@@ -87,8 +87,17 @@ class DemoExecution(ExecutionAdapter):
 
     async def submit(self, decision: TradeDecision) -> OrderHandle:
         import time
-        duration_unit = "m"
-        duration = max(1, (decision.selected_expiry_bars or 5))
+        # 2026-12-29: duration/duration_unit now come straight from the
+        # decision's own resolved duration (ticks/seconds/minutes -- see
+        # monte_carlo/expiry_selector.py's cross-unit "shortest qualifying"
+        # selection) instead of being hardcoded to minutes. Deriv's own unit
+        # codes ("t"/"s"/"m") are exactly the codes used internally
+        # throughout this project, so no translation is needed.
+        # execution/deriv_api.py's request_rise_fall_proposal already
+        # accepted an arbitrary duration_unit at the wire-protocol level;
+        # this call site was the only thing still hardcoding "m".
+        duration_unit = decision.selected_expiry_unit or "m"
+        duration = max(1, (decision.selected_expiry_count or 5))
         proposal = await self.client.request_rise_fall_proposal(
             symbol=decision.symbol, contract_type=decision.direction, duration=duration,
             duration_unit=duration_unit, stake=decision.stake, currency=self.currency,

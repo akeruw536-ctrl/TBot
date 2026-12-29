@@ -51,15 +51,17 @@ timeframes:
   - "15m"
   - "30m"
 
+# NOTE: this top-level list is currently unused scaffolding (app/config.py
+# requires the field to exist, but nothing in engine/pipeline.py or
+# monte_carlo/ actually reads it -- the ACTIVE duration menu is the
+# monte_carlo: section below). Trimmed to 5 minutes to match the new cap
+# and avoid being misleading if that changes in the future.
 candidate_expiries_seconds:
   - 60       # 1m
   - 120      # 2m
   - 180      # 3m
+  - 240      # 4m
   - 300      # 5m
-  - 600      # 10m
-  - 900      # 15m
-  - 1200     # 20m
-  - 1800     # 30m
 
 data:
   history_ticks_per_symbol: 300000   # pulled incrementally, see data/historical.py
@@ -95,14 +97,36 @@ decision:
   min_entry_quality: 0.45
   max_obstacle_risk: 0.75
 
-# Monte Carlo Expiry Engine (monte_carlo/): used only to pick an expiry
+# Monte Carlo Expiry Engine (monte_carlo/): used only to pick a duration
 # AFTER a direction has already been decided -- never for the direction
-# itself. candidate_horizons_bars are in BARS of whatever timeframe the
-# decision is running on, not seconds.
+# itself.
+#
+# 2026-12-29: duration menu moved from "up to 30 one-minute bars" to a
+# ticks/seconds/minutes menu, per an explicit request to stop trading
+# anything longer than 5 minutes and to start trading ticks/seconds too:
+#   - candidate_ticks / candidate_seconds feed monte_carlo/tick_level.py's
+#     REAL tick-level probability model (bootstrapped from the live raw
+#     tick stream, not an approximation of the 1-minute model).
+#   - candidate_horizons_bars (now capped at 5) feeds the existing 1-minute
+#     bar-level model (monte_carlo/conditional.py) unchanged.
+# monte_carlo/expiry_selector.py then compares every candidate across all
+# three units by actual wall-clock duration and picks the SHORTEST one that
+# clears min_prob_to_trade (not the highest-confidence one).
+#
+# candidate_ticks/candidate_seconds default to what Deriv commonly
+# documents for Rise/Fall on synthetic indices (5-10 ticks; seconds in
+# multiples of 15, up to 30) -- if your account/symbol's actual Deriv
+# proposal constraints differ, adjust these; an invalid combination is
+# rejected by Deriv's own proposal call (see execution/adapters.py) rather
+# than silently misbehaving.
 monte_carlo:
   n_sims: 5000
   block_size: 10
-  candidate_horizons_bars: [1, 2, 3, 5, 10, 15, 20, 30]
+  candidate_horizons_bars: [1, 2, 3, 4, 5]     # minutes, capped at 5
+  candidate_ticks: [5, 6, 7, 8, 9, 10]         # ticks, capped at 10
+  candidate_seconds: [15, 30]                  # seconds, capped at 30
+  tick_block_size: 5
+  tick_min_block_len: 50
   min_prob_to_trade: 0.52
   plateau_tolerance: 0.03
 

@@ -61,11 +61,13 @@ def format_decision_block(decision: TradeDecision) -> str:
     if mc:
         best = mc["candidates"][0] if mc["candidates"] else {}
         lines.append(f"[MONTE_CARLO] conditioning={mc['conditioning']} n_candidates={len(mc['candidates'])} "
-                     f"best_horizon_bars={best.get('horizon_bars', 'n/a')} "
+                     f"first_candidate={best.get('count', 'n/a')}{best.get('unit', '')} "
                      f"prob_itm={best.get('prob_itm_call' if decision.direction == 'CALL' else 'prob_itm_put', 'n/a')}")
     else:
         lines.append("[MONTE_CARLO] not run (no directional candidate)")
 
+    duration = (f"{decision.selected_expiry_count}{decision.selected_expiry_unit}"
+                if decision.selected_expiry_unit else "n/a")
     lines.append(f"[DECISION] {decision.direction} consensus_strength={decision.consensus_strength:.3f} "
-                 f"duration={decision.selected_expiry_bars} reason=\"{decision.reason}\"")
+                 f"duration={duration} reason=\"{decision.reason}\"")
     return "\n".join(lines)

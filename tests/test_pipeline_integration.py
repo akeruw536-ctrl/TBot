@@ -28,7 +28,20 @@ def test_active_trade_blocking_structurally_prevents_overlap(tmp_path):
     """Spec section 22's bug: a trade must stay 'active' until its duration
     expires, and must block new entries on the same symbol meanwhile. This
     asserts the blocked count is strictly positive on a run that produces
-    at least one trade -- the bug this fixes made that count always zero."""
+    at least one trade -- the bug this fixes made that count always zero.
+
+    This test (and simulate_ticks-backed tests generally) used to be
+    intermittently flaky ACROSS SEPARATE TEST RUNS despite a fixed seed=3:
+    root-caused 2026-12-29 to data/historical.py:simulate_ticks() seeding
+    its RNG with `hash(symbol)`, and Python randomizes str hashing per
+    process (PYTHONHASHSEED) by design -- so "the same seed" was silently
+    producing a different synthetic tick series on every fresh interpreter
+    launch, including every separate pytest invocation. Fixed by replacing
+    hash(symbol) with a real deterministic checksum (zlib.crc32) in that
+    function; this test is the regression guard for that fix staying fixed,
+    not just for the active-trade-blocking logic it was originally written
+    for. See data/historical.py:_stable_symbol_offset's docstring for the
+    full incident writeup."""
     summary = run_pipeline_backtest(symbol="R_10", timeframes=["1m"], base_timeframe="1m",
                                      n_ticks=40000, live_split_frac=0.6, seed=3)
     if summary.n_trades > 0:

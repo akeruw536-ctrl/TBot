@@ -30,9 +30,18 @@ import numpy as np
 from collections import Counter
 
 from monte_carlo.conditional import simulate_conditional_outcomes
-from monte_carlo.expiry_selector import select_robust_expiry
+from monte_carlo.expiry_selector import DurationCandidateOutcome, select_robust_expiry
 
 _CANDIDATE_HORIZONS = [1, 2, 3, 5, 10, 15, 20, 30]
+
+
+def _as_duration_candidates(outcomes):
+    """select_robust_expiry now compares candidates by wall-clock seconds
+    across ticks/seconds/minutes (2026-12-29); this test only exercises
+    minute-bar outcomes, so each bar is exactly 60 wall-clock seconds."""
+    return [DurationCandidateOutcome(unit="m", count=o.horizon_bars, wall_clock_seconds=float(o.horizon_bars * 60),
+                                      prob_itm_call=o.prob_itm_call, prob_itm_put=o.prob_itm_put)
+            for o in outcomes]
 
 
 def test_zero_true_drift_does_not_systematically_select_longest_horizon():
@@ -52,10 +61,10 @@ def test_zero_true_drift_does_not_systematically_select_longest_horizon():
             invalidation_distance_pct=None, n_sims=5000, block_size=10,
             min_block_len=30, seed=trial_seed + 1000,
         )
-        sel = select_robust_expiry(outcomes, direction)
-        if sel.selected_horizon_bars is not None:
+        sel = select_robust_expiry(_as_duration_candidates(outcomes), direction)
+        if sel.selected_count is not None:
             cleared += 1
-            tally[sel.selected_horizon_bars] += 1
+            tally[sel.selected_count] += 1
 
     longest = max(_CANDIDATE_HORIZONS)
     # Before the fix: 8 of 12 cleared trials landed on the longest horizon.
@@ -79,8 +88,8 @@ def test_fix_does_not_erase_a_genuine_drift_signal():
             invalidation_distance_pct=None, n_sims=5000, block_size=10,
             min_block_len=30, seed=trial_seed + 6000,
         )
-        sel = select_robust_expiry(outcomes, "CALL")
-        if sel.selected_horizon_bars is not None:
+        sel = select_robust_expiry(_as_duration_candidates(outcomes), "CALL")
+        if sel.selected_count is not None:
             cleared += 1
 
     assert cleared >= 15  # a genuine strong edge must not be suppressed

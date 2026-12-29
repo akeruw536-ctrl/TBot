@@ -22,7 +22,7 @@ import pytest
 from sklearn.ensemble import HistGradientBoostingClassifier
 
 from models.production_model import ProductionModel
-from monte_carlo.conditional import _block_bootstrap_from_pool
+from monte_carlo.conditional import block_bootstrap_from_pool
 
 
 def _old_per_row_loop(pm: ProductionModel, X: np.ndarray) -> np.ndarray:
@@ -85,7 +85,7 @@ def test_vectorized_block_bootstrap_shape_and_bounds():
     pool = [rng_data.normal(0.0001, 0.001, size=200) for _ in range(3)]
     n_sims, horizon_bars, block_size = 1000, 23, 10
 
-    paths = _block_bootstrap_from_pool(pool, horizon_bars, n_sims, block_size, np.random.default_rng(5))
+    paths = block_bootstrap_from_pool(pool, horizon_bars, n_sims, block_size, np.random.default_rng(5))
 
     assert paths.shape == (n_sims, horizon_bars)
     assert np.isfinite(paths).all()
@@ -99,7 +99,7 @@ def test_vectorized_block_bootstrap_shape_and_bounds():
 def test_vectorized_block_bootstrap_rejects_insufficient_history():
     pool = [np.array([0.001, 0.002])]   # far shorter than block_size * 3
     with pytest.raises(ValueError):
-        _block_bootstrap_from_pool(pool, horizon_bars=5, n_sims=100, block_size=10,
+        block_bootstrap_from_pool(pool, horizon_bars=5, n_sims=100, block_size=10,
                                     rng=np.random.default_rng(0))
 
 
@@ -109,6 +109,6 @@ def test_vectorized_block_bootstrap_statistics_match_reference_distribution():
     constant returns must reproduce exactly that constant compounded
     forward, regardless of which blocks/positions were drawn."""
     pool = [np.full(200, 0.001)]
-    paths = _block_bootstrap_from_pool(pool, horizon_bars=10, n_sims=500, block_size=10,
+    paths = block_bootstrap_from_pool(pool, horizon_bars=10, n_sims=500, block_size=10,
                                         rng=np.random.default_rng(9))
     assert np.allclose(paths, 0.001)
